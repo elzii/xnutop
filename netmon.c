@@ -1,0 +1,1099 @@
+#define _DARWIN_C_SOURCE 1
+
+#include "netmon.h"
+
+#include <sys/types.h>
+#include <sys/param.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/proc_info.h>
+#include <libproc.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdarg.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <unistd.h>
+#include <time.h>
+#include <math.h>
+#include <pthread.h>
+
+#define CHART_MIN_SCALE 65536.0
+
+/* Colors matching our dashboard theme */
+#define CLR_RESET       "\033[0m"
+#define CLR_BORDER      "\033[38;5;240m"
+#define CLR_MUTED       "\033[38;5;245m"
+#define CLR_BOLD_WHITE  "\033[1;37m"
+#define CLR_DIM_WHITE   "\033[0;37m"
+#define CLR_GREEN       "\033[1;32m"
+#define CLR_RED         "\033[1;91m"
+#define CLR_CYAN        "\033[1;36m"
+#define CLR_SEL_BG      "\033[48;5;238m\033[1m"
+
+static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static const char *BRAILLE_UP[25] = {
+    " ", "⢀", "⢠", "⢰", "⢸",
+    "⡀", "⣀", "⣠", "⣰", "⣸",
+    "⡄", "⣄", "⣤", "⣴", "⣼",
+    "⡆", "⣆", "⣦", "⣶", "⣾",
+    "⡇", "⣇", "⣧", "⣷", "⣿"
+};
+
+static const char *BRAILLE_DOWN[25] = {
+    " ", "⠈", "⠘", "⠸", "⢸",
+    "⠁", "⠉", "⠙", "⠹", "⢹",
+    "⠃", "⠋", "⠛", "⠻", "⢻",
+    "⠇", "⠏", "⠟", "⠿", "⢿",
+    "⡇", "⡏", "⡟", "⡿", "⣿"
+};
+
+typedef struct {
+    pid_t pid;
+    char name[128];
+    int conns;
+    uint64_t total_rx;
+    uint64_t total_tx;
+    uint64_t session_rx;
+    uint64_t session_tx;
+    uint64_t last_raw_rx;
+    uint64_t last_raw_tx;
+    double rate_rx;
+    double rate_tx;
+    double last_update;
+    bool has_baseline;
+    bool active;
+} InternalProcessRecord;
+
+static InternalProcessRecord g_procs[NETMON_MAX_PROCS];
+static size_t g_proc_count = 0;
+
+static NetSocketDetail g_sockets[NETMON_MAX_SOCKETS];
+static size_t g_socket_count = 0;
+static pid_t g_inspected_pid = 0;
+
+static double g_history_rx[NETMON_CHART_HISTORY_LEN] = {0};
+static double g_history_tx[NETMON_CHART_HISTORY_LEN] = {0};
+static size_t g_history_idx = 0;
+static size_t g_history_count = 0;
+
+static double g_peak_rx = CHART_MIN_SCALE;
+static double g_peak_tx = CHART_MIN_SCALE;
+
+static uint64_t g_session_rx = 0;
+static uint64_t g_session_tx = 0;
+static uint64_t g_lifetime_rx = 0;
+static uint64_t g_lifetime_tx = 0;
+
+static int g_selected_index = 0;
+static NetSortColumn g_sort_by = NET_SORT_DOWN_RATE;
+static bool g_sort_descending = true;
+static bool g_detail_open = false;
+static bool g_show_lifetime_totals = false;
+static bool g_show_chart = true;
+
+static double get_time_sec(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
+}
+
+int term_display_width(const char *s) {
+    int width = 0;
+    while (*s) {
+        if (*s == '\033') {
+            s++;
+            if (*s == '[') {
+                s++;
+                while (*s && !((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z'))) {
+                    s++;
+                }
+                if (*s) s++;
+            }
+            continue;
+        }
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x80) {
+            width++;
+            s++;
+        } else if ((c & 0xE0) == 0xC0) {
+            width += 1;
+            s += (s[1] ? 2 : 1);
+        } else if ((c & 0xF0) == 0xE0) {
+            width += 1;
+            s += (s[1] && s[2] ? 3 : 1);
+        } else if ((c & 0xF8) == 0xF0) {
+            width += 2;
+            s += (s[1] && s[2] && s[3] ? 4 : 1);
+        } else {
+            s++;
+        }
+    }
+    return width;
+}
+
+static int utf8_display_width(const char *s) {
+    return term_display_width(s);
+}
+
+static void format_iec_rate(char *out, size_t out_len, double bytes_per_sec) {
+    if (bytes_per_sec < 1024.0) {
+        snprintf(out, out_len, "%.1f B/s", bytes_per_sec);
+    } else if (bytes_per_sec < 1048576.0) {
+        snprintf(out, out_len, "%.1f KB/s", bytes_per_sec / 1024.0);
+    } else if (bytes_per_sec < 1073741824.0) {
+        snprintf(out, out_len, "%.2f MB/s", bytes_per_sec / 1048576.0);
+    } else {
+        snprintf(out, out_len, "%.2f GB/s", bytes_per_sec / 1073741824.0);
+    }
+}
+
+static void format_bits_rate(char *out, size_t out_len, double bytes_per_sec) {
+    double bits = bytes_per_sec * 8.0;
+    if (bits < 1000.0) {
+        snprintf(out, out_len, "(%.0f bps)", bits);
+    } else if (bits < 1000000.0) {
+        double k = bits / 1024.0;
+        if (k >= 100.0) snprintf(out, out_len, "(%.0f Kbps)", k);
+        else snprintf(out, out_len, "(%.1f Kbps)", k);
+    } else if (bits < 1000000000.0) {
+        double m = bits / 1048576.0;
+        if (m >= 100.0) snprintf(out, out_len, "(%.0f Mbps)", m);
+        else snprintf(out, out_len, "(%.1f Mbps)", m);
+    } else {
+        double g = bits / 1073741824.0;
+        snprintf(out, out_len, "(%.1f Gbps)", g);
+    }
+}
+
+static void format_iec_bytes(char *out, size_t out_len, double bytes) {
+    if (bytes < 1024.0) {
+        snprintf(out, out_len, "%.0f B", bytes);
+    } else if (bytes < 1048576.0) {
+        snprintf(out, out_len, "%.1f KB", bytes / 1024.0);
+    } else if (bytes < 1073741824.0) {
+        snprintf(out, out_len, "%.1f MB", bytes / 1048576.0);
+    } else if (bytes < 1099511627776.0) {
+        snprintf(out, out_len, "%.2f GB", bytes / 1073741824.0);
+    } else {
+        snprintf(out, out_len, "%.2f TB", bytes / 1099511627776.0);
+    }
+}
+
+static bool is_ignored_name(const char *name) {
+    if (!name) return false;
+    char lower[128];
+    size_t i = 0;
+    while (name[i] && i < sizeof(lower) - 1) {
+        lower[i] = (char)tolower((unsigned char)name[i]);
+        i++;
+    }
+    lower[i] = '\0';
+    return (strstr(lower, "mdns") != NULL || strstr(lower, "responder") != NULL);
+}
+
+static bool is_loopback(const char *addr) {
+    if (!addr) return false;
+    return (strstr(addr, "127.0.0.") != NULL ||
+            strncmp(addr, "127.", 4) == 0 ||
+            strstr(addr, "::1") != NULL ||
+            strstr(addr, "localhost") != NULL ||
+            strstr(addr, "lo0") != NULL);
+}
+
+static const char *tcp_state_to_str(int state) {
+    switch (state) {
+        case 0: return "CLOSED";
+        case 1: return "LISTEN";
+        case 2: return "SYN_SENT";
+        case 3: return "SYN_RCVD";
+        case 4: return "ESTABLISHED";
+        case 5: return "CLOSE_WAIT";
+        case 6: return "FIN_WAIT_1";
+        case 7: return "CLOSING";
+        case 8: return "LAST_ACK";
+        case 9: return "FIN_WAIT_2";
+        case 10: return "TIME_WAIT";
+        default: return "UNKNOWN";
+    }
+}
+
+static void resolve_proc_name(pid_t pid, char *out, size_t out_len) {
+    int mib_args[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    char arg_buf[2048];
+    size_t size = sizeof(arg_buf);
+
+    if (sysctl(mib_args, 3, arg_buf, &size, NULL, 0) == 0 && size > sizeof(int)) {
+        char *exec_path = arg_buf + sizeof(int);
+        char *base = strrchr(exec_path, '/');
+        const char *name = base ? base + 1 : exec_path;
+        if (*name != '\0') {
+            snprintf(out, out_len, "%s", name);
+            return;
+        }
+    }
+
+    char p_name[256];
+    if (proc_name(pid, p_name, sizeof(p_name)) > 0) {
+        snprintf(out, out_len, "%s", p_name);
+        return;
+    }
+    snprintf(out, out_len, "PID %d", pid);
+}
+
+static InternalProcessRecord *find_or_create_proc(pid_t pid) {
+    for (size_t i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid) {
+            return &g_procs[i];
+        }
+    }
+    if (g_proc_count >= NETMON_MAX_PROCS) return NULL;
+    InternalProcessRecord *rec = &g_procs[g_proc_count++];
+    memset(rec, 0, sizeof(*rec));
+    rec->pid = pid;
+    resolve_proc_name(pid, rec->name, sizeof(rec->name));
+    rec->last_update = get_time_sec();
+    return rec;
+}
+
+static void poll_libproc_sockets(void) {
+    for (size_t i = 0; i < g_proc_count; i++) {
+        g_procs[i].conns = 0;
+        g_procs[i].active = false;
+    }
+    g_socket_count = 0;
+
+    int num_pids = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (num_pids <= 0) return;
+
+    pid_t *pids = malloc((size_t)num_pids * sizeof(pid_t));
+    if (!pids) return;
+
+    int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)((size_t)num_pids * sizeof(pid_t)));
+    int actual_pids = bytes / (int)sizeof(pid_t);
+
+    for (int i = 0; i < actual_pids; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+
+        int fds_size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+        if (fds_size <= 0) continue;
+
+        struct proc_fdinfo *fds = malloc((size_t)fds_size);
+        if (!fds) continue;
+
+        int fds_count = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fds_size) / (int)sizeof(struct proc_fdinfo);
+        int non_loopback_conns = 0;
+
+        for (int j = 0; j < fds_count; j++) {
+            if (fds[j].proc_fdtype == PROX_FDTYPE_SOCKET) {
+                struct socket_fdinfo si;
+                int sz = proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof(si));
+                if (sz == (int)sizeof(si)) {
+                    int family = si.psi.soi_family;
+                    int proto = si.psi.soi_protocol;
+
+                    if (family != AF_INET && family != AF_INET6) continue;
+                    if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) continue;
+
+                    struct in_sockinfo *ini = &si.psi.soi_proto.pri_in;
+                    char laddr[INET6_ADDRSTRLEN] = {0};
+                    char raddr[INET6_ADDRSTRLEN] = {0};
+                    int lport = 0, rport = 0;
+
+                    if (family == AF_INET) {
+                        inet_ntop(AF_INET, &ini->insi_laddr.ina_46.i46a_addr4, laddr, sizeof(laddr));
+                        inet_ntop(AF_INET, &ini->insi_faddr.ina_46.i46a_addr4, raddr, sizeof(raddr));
+                        lport = ntohs(ini->insi_lport);
+                        rport = ntohs(ini->insi_fport);
+                    } else {
+                        inet_ntop(AF_INET6, &ini->insi_laddr.ina_6, laddr, sizeof(laddr));
+                        inet_ntop(AF_INET6, &ini->insi_faddr.ina_6, raddr, sizeof(raddr));
+                        lport = ntohs(ini->insi_lport);
+                        rport = ntohs(ini->insi_fport);
+                    }
+
+                    if (is_loopback(laddr) || is_loopback(raddr)) continue;
+                    non_loopback_conns++;
+
+                    if (g_detail_open && pid == g_inspected_pid && g_socket_count < NETMON_MAX_SOCKETS) {
+                        NetSocketDetail *sd = &g_sockets[g_socket_count++];
+                        snprintf(sd->proto, sizeof(sd->proto), "%s", (proto == IPPROTO_TCP) ? "tcp" : "udp");
+                        snprintf(sd->local, sizeof(sd->local), "%s:%d", laddr, lport);
+                        snprintf(sd->remote, sizeof(sd->remote), "%s:%d", raddr, rport);
+
+                        const char *st_str = "ESTABLISHED";
+                        if (proto == IPPROTO_TCP) {
+                            st_str = tcp_state_to_str(si.psi.soi_proto.pri_tcp.tcpsi_state);
+                        }
+                        snprintf(sd->state, sizeof(sd->state), "%s", st_str);
+                        sd->bytes_in = si.psi.soi_rcv.sbi_cc;
+                        sd->bytes_out = si.psi.soi_snd.sbi_cc;
+                    }
+                }
+            }
+        }
+        free(fds);
+
+        if (non_loopback_conns > 0) {
+            InternalProcessRecord *rec = find_or_create_proc(pid);
+            if (rec && !is_ignored_name(rec->name)) {
+                rec->conns = non_loopback_conns;
+                rec->active = true;
+            }
+        }
+    }
+    free(pids);
+}
+
+static void collect_sockets_for_pid(pid_t pid) {
+    g_socket_count = 0;
+    if (pid <= 0) return;
+
+    int fds_size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (fds_size <= 0) return;
+
+    struct proc_fdinfo *fds = malloc((size_t)fds_size);
+    if (!fds) return;
+
+    int fds_count = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fds_size) / (int)sizeof(struct proc_fdinfo);
+    for (int j = 0; j < fds_count && g_socket_count < NETMON_MAX_SOCKETS; j++) {
+        if (fds[j].proc_fdtype == PROX_FDTYPE_SOCKET) {
+            struct socket_fdinfo si;
+            int sz = proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof(si));
+            if (sz == (int)sizeof(si)) {
+                int family = si.psi.soi_family;
+                int proto = si.psi.soi_protocol;
+
+                if (family != AF_INET && family != AF_INET6) continue;
+                if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) continue;
+
+                struct in_sockinfo *ini = &si.psi.soi_proto.pri_in;
+                char laddr[INET6_ADDRSTRLEN] = {0};
+                char raddr[INET6_ADDRSTRLEN] = {0};
+                int lport = 0, rport = 0;
+
+                if (family == AF_INET) {
+                    inet_ntop(AF_INET, &ini->insi_laddr.ina_46.i46a_addr4, laddr, sizeof(laddr));
+                    inet_ntop(AF_INET, &ini->insi_faddr.ina_46.i46a_addr4, raddr, sizeof(raddr));
+                    lport = ntohs(ini->insi_lport);
+                    rport = ntohs(ini->insi_fport);
+                } else {
+                    inet_ntop(AF_INET6, &ini->insi_laddr.ina_6, laddr, sizeof(laddr));
+                    inet_ntop(AF_INET6, &ini->insi_faddr.ina_6, raddr, sizeof(raddr));
+                    lport = ntohs(ini->insi_lport);
+                    rport = ntohs(ini->insi_fport);
+                }
+
+                if (is_loopback(laddr) || is_loopback(raddr)) continue;
+
+                NetSocketDetail *sd = &g_sockets[g_socket_count++];
+                snprintf(sd->proto, sizeof(sd->proto), "%s", (proto == IPPROTO_TCP) ? "tcp" : "udp");
+                snprintf(sd->local, sizeof(sd->local), "%s:%d", laddr, lport);
+                snprintf(sd->remote, sizeof(sd->remote), "%s:%d", raddr, rport);
+
+                const char *st_str = "ESTABLISHED";
+                if (proto == IPPROTO_TCP) {
+                    st_str = tcp_state_to_str(si.psi.soi_proto.pri_tcp.tcpsi_state);
+                }
+                snprintf(sd->state, sizeof(sd->state), "%s", st_str);
+                sd->bytes_in = si.psi.soi_rcv.sbi_cc;
+                sd->bytes_out = si.psi.soi_snd.sbi_cc;
+            }
+        }
+    }
+    free(fds);
+}
+
+static int parse_csv_line(char *line, char **fields, int max_fields) {
+    int count = 0;
+    char *p = line;
+    while (*p && count < max_fields) {
+        fields[count++] = p;
+        while (*p && *p != ',' && *p != '\r' && *p != '\n') p++;
+        if (*p == ',') {
+            *p = '\0';
+            p++;
+        } else if (*p == '\r' || *p == '\n') {
+            *p = '\0';
+            break;
+        }
+    }
+    return count;
+}
+
+static void collect_nettop_bandwidth(void) {
+    FILE *fp = popen("nettop -n -P -L 1 2>/dev/null", "r");
+    if (!fp) return;
+
+    char line[4096];
+    char *fields[64];
+    int col_in = -1, col_out = -1;
+    double now = get_time_sec();
+
+    while (fgets(line, sizeof(line), fp)) {
+        char copy[4096];
+        strlcpy(copy, line, sizeof(copy));
+        int nfields = parse_csv_line(copy, fields, 64);
+        if (nfields < 2) continue;
+
+        if (strstr(line, "bytes_in") || strstr(line, "bytes in") || strstr(line, "bytes_out")) {
+            for (int i = 0; i < nfields; i++) {
+                char *f = fields[i];
+                while (*f == ' ') f++;
+                if (strcasecmp(f, "bytes_in") == 0 || strcasecmp(f, "bytes in") == 0) col_in = i;
+                else if (strcasecmp(f, "bytes_out") == 0 || strcasecmp(f, "bytes out") == 0) col_out = i;
+            }
+            continue;
+        }
+
+        if (nfields <= 1) continue;
+        char *proc_field = fields[1];
+        if (is_ignored_name(proc_field)) continue;
+
+        char *dot = strrchr(proc_field, '.');
+        if (!dot || *(dot + 1) == '\0') continue;
+
+        char *endptr = NULL;
+        long val = strtol(dot + 1, &endptr, 10);
+        if (!endptr || *endptr != '\0' || val <= 0 || val >= 1000000) continue;
+
+        pid_t pid = (pid_t)val;
+        uint64_t rx = 0, tx = 0;
+        int target_in = (col_in >= 0) ? col_in : 2;
+        int target_out = (col_out >= 0) ? col_out : 3;
+
+        if (target_in < nfields) rx = strtoull(fields[target_in], NULL, 10);
+        if (target_out < nfields) tx = strtoull(fields[target_out], NULL, 10);
+
+        InternalProcessRecord *rec = find_or_create_proc(pid);
+        if (!rec || is_ignored_name(rec->name)) continue;
+
+        if (!rec->has_baseline) {
+            rec->total_rx = rx;
+            rec->total_tx = tx;
+            rec->last_raw_rx = rx;
+            rec->last_raw_tx = tx;
+            rec->session_rx = 0;
+            rec->session_tx = 0;
+            rec->rate_rx = 0.0;
+            rec->rate_tx = 0.0;
+            rec->last_update = now;
+            rec->has_baseline = true;
+        } else {
+            double dt = now - rec->last_update;
+            if (dt > 0.05) {
+                if (rx >= rec->last_raw_rx) {
+                    uint64_t diff_rx = rx - rec->last_raw_rx;
+                    rec->rate_rx = (double)diff_rx / dt;
+                    rec->session_rx += diff_rx;
+                    g_session_rx += diff_rx;
+                }
+                if (tx >= rec->last_raw_tx) {
+                    uint64_t diff_tx = tx - rec->last_raw_tx;
+                    rec->rate_tx = (double)diff_tx / dt;
+                    rec->session_tx += diff_tx;
+                    g_session_tx += diff_tx;
+                }
+                rec->total_rx = rx;
+                rec->total_tx = tx;
+                rec->last_raw_rx = rx;
+                rec->last_raw_tx = tx;
+                rec->last_update = now;
+            }
+        }
+    }
+    pclose(fp);
+}
+
+static int compare_procs(const void *a, const void *b) {
+    const InternalProcessRecord *pa = (const InternalProcessRecord *)a;
+    const InternalProcessRecord *pb = (const InternalProcessRecord *)b;
+    int res = 0;
+
+    switch (g_sort_by) {
+        case NET_SORT_DOWN_RATE:
+            if (pa->rate_rx < pb->rate_rx) res = -1;
+            else if (pa->rate_rx > pb->rate_rx) res = 1;
+            else res = (pa->conns - pb->conns);
+            break;
+        case NET_SORT_UP_RATE:
+            if (pa->rate_tx < pb->rate_tx) res = -1;
+            else if (pa->rate_tx > pb->rate_tx) res = 1;
+            else res = (pa->conns - pb->conns);
+            break;
+        case NET_SORT_CONNS:
+            res = (pa->conns - pb->conns);
+            break;
+        case NET_SORT_TOTAL_RX: {
+            uint64_t rxa = g_show_lifetime_totals ? pa->total_rx : pa->session_rx;
+            uint64_t rxb = g_show_lifetime_totals ? pb->total_rx : pb->session_rx;
+            if (rxa < rxb) res = -1;
+            else if (rxa > rxb) res = 1;
+            break;
+        }
+        case NET_SORT_TOTAL_TX: {
+            uint64_t txa = g_show_lifetime_totals ? pa->total_tx : pa->session_tx;
+            uint64_t txb = g_show_lifetime_totals ? pb->total_tx : pb->session_tx;
+            if (txa < txb) res = -1;
+            else if (txa > txb) res = 1;
+            break;
+        }
+        case NET_SORT_PID:
+            res = (pa->pid - pb->pid);
+            break;
+        case NET_SORT_NAME:
+            res = strcasecmp(pa->name, pb->name);
+            break;
+        default:
+            break;
+    }
+    return g_sort_descending ? -res : res;
+}
+
+void netmon_init(void) {
+    pthread_mutex_lock(&g_mutex);
+    memset(g_procs, 0, sizeof(g_procs));
+    g_proc_count = 0;
+    g_selected_index = 0;
+    g_session_rx = 0;
+    g_session_tx = 0;
+    g_lifetime_rx = 0;
+    g_lifetime_tx = 0;
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_cleanup(void) {
+    // nothing dynamically allocated to cleanup
+}
+
+void netmon_poll(void) {
+    pthread_mutex_lock(&g_mutex);
+
+    poll_libproc_sockets();
+    collect_nettop_bandwidth();
+
+    size_t active_cnt = 0;
+    double sum_down = 0.0, sum_up = 0.0;
+    uint64_t cur_life_rx = 0, cur_life_tx = 0;
+
+    for (size_t i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].active && !is_ignored_name(g_procs[i].name)) {
+            if (active_cnt != i) {
+                g_procs[active_cnt] = g_procs[i];
+            }
+            sum_down += g_procs[active_cnt].rate_rx;
+            sum_up += g_procs[active_cnt].rate_tx;
+            cur_life_rx += g_procs[active_cnt].total_rx;
+            cur_life_tx += g_procs[active_cnt].total_tx;
+            active_cnt++;
+        }
+    }
+    g_proc_count = active_cnt;
+
+    if (cur_life_rx > g_lifetime_rx) g_lifetime_rx = cur_life_rx;
+    if (cur_life_tx > g_lifetime_tx) g_lifetime_tx = cur_life_tx;
+
+    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+
+    g_history_rx[g_history_idx] = sum_down;
+    g_history_tx[g_history_idx] = sum_up;
+    g_history_idx = (g_history_idx + 1) % NETMON_CHART_HISTORY_LEN;
+    if (g_history_count < NETMON_CHART_HISTORY_LEN) g_history_count++;
+
+    if (g_proc_count > 0) {
+        if (g_selected_index >= (int)g_proc_count) g_selected_index = (int)g_proc_count - 1;
+        if (g_selected_index < 0) g_selected_index = 0;
+        g_inspected_pid = g_procs[g_selected_index].pid;
+    }
+
+    pthread_mutex_unlock(&g_mutex);
+}
+
+int netmon_get_proc_count(void) {
+    return (int)g_proc_count;
+}
+
+int netmon_get_selected_index(void) {
+    return g_selected_index;
+}
+
+void netmon_select_prev(void) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_selected_index > 0) {
+        g_selected_index--;
+        if (g_selected_index < (int)g_proc_count) {
+            g_inspected_pid = g_procs[g_selected_index].pid;
+            if (g_detail_open) collect_sockets_for_pid(g_inspected_pid);
+        }
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_select_next(void) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_selected_index < (int)g_proc_count - 1) {
+        g_selected_index++;
+        if (g_selected_index < (int)g_proc_count) {
+            g_inspected_pid = g_procs[g_selected_index].pid;
+            if (g_detail_open) collect_sockets_for_pid(g_inspected_pid);
+        }
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_select_index(int idx) {
+    pthread_mutex_lock(&g_mutex);
+    if (idx >= 0 && idx < (int)g_proc_count) {
+        g_selected_index = idx;
+        g_inspected_pid = g_procs[g_selected_index].pid;
+        if (g_detail_open) collect_sockets_for_pid(g_inspected_pid);
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_cycle_sort(void) {
+    pthread_mutex_lock(&g_mutex);
+    g_sort_by = (NetSortColumn)((g_sort_by + 1) % NET_SORT_COUNT);
+    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_set_sort(NetSortColumn col) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_sort_by == col) {
+        g_sort_descending = !g_sort_descending;
+    } else {
+        g_sort_by = col;
+        g_sort_descending = true;
+    }
+    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_toggle_sort_dir(void) {
+    pthread_mutex_lock(&g_mutex);
+    g_sort_descending = !g_sort_descending;
+    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_toggle_totals(void) {
+    pthread_mutex_lock(&g_mutex);
+    g_show_lifetime_totals = !g_show_lifetime_totals;
+    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_toggle_drawer(void) {
+    pthread_mutex_lock(&g_mutex);
+    g_detail_open = !g_detail_open;
+    if (g_detail_open && g_proc_count > 0 && g_selected_index < (int)g_proc_count) {
+        g_inspected_pid = g_procs[g_selected_index].pid;
+        collect_sockets_for_pid(g_inspected_pid);
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_toggle_chart(void) {
+    pthread_mutex_lock(&g_mutex);
+    g_show_chart = !g_show_chart;
+    pthread_mutex_unlock(&g_mutex);
+}
+
+bool netmon_is_drawer_open(void) { return g_detail_open; }
+bool netmon_is_chart_shown(void) { return g_show_chart; }
+bool netmon_is_lifetime_totals(void) { return g_show_lifetime_totals; }
+NetSortColumn netmon_get_sort_col(void) { return g_sort_by; }
+bool netmon_get_sort_desc(void) { return g_sort_descending; }
+
+double netmon_get_curr_rx(void) {
+    size_t last_idx = (g_history_idx + NETMON_CHART_HISTORY_LEN - 1) % NETMON_CHART_HISTORY_LEN;
+    return g_history_rx[last_idx];
+}
+
+double netmon_get_curr_tx(void) {
+    size_t last_idx = (g_history_idx + NETMON_CHART_HISTORY_LEN - 1) % NETMON_CHART_HISTORY_LEN;
+    return g_history_tx[last_idx];
+}
+
+uint64_t netmon_get_disp_rx(void) {
+    return g_show_lifetime_totals ? g_lifetime_rx : g_session_rx;
+}
+
+uint64_t netmon_get_disp_tx(void) {
+    return g_show_lifetime_totals ? g_lifetime_tx : g_session_tx;
+}
+
+static void smooth_series(double *arr, int len, int passes) {
+    if (len < 3) return;
+    double *temp = malloc(sizeof(double) * (size_t)len);
+    if (!temp) return;
+
+    for (int p = 0; p < passes; p++) {
+        memcpy(temp, arr, sizeof(double) * (size_t)len);
+        for (int i = 0; i < len; i++) {
+            double prev = (i > 0) ? temp[i - 1] : temp[i];
+            double next = (i < len - 1) ? temp[i + 1] : temp[i];
+            arr[i] = 0.25 * prev + 0.50 * temp[i] + 0.25 * next;
+        }
+    }
+    free(temp);
+}
+
+/* Rate meter generator */
+static const char *get_rate_block(double ratio) {
+    if (ratio <= 0.001) return " ";
+    if (ratio < 0.25)   return "▄";
+    if (ratio < 0.50)   return "▅";
+    if (ratio < 0.75)   return "▆";
+    if (ratio < 0.90)   return "▇";
+    return "█";
+}
+
+static void pad_to_width(char *line, size_t maxlen, int width) {
+    int cur = utf8_display_width(line);
+    if (cur < width) {
+        int off = (int)strlen(line);
+        int needed = width - cur;
+        for (int i = 0; i < needed && off < (int)maxlen - 1; i++) {
+            line[off++] = ' ';
+        }
+        line[off] = '\0';
+    }
+}
+
+int netmon_render_chart_lines(char lines[7][1024], int width) {
+    pthread_mutex_lock(&g_mutex);
+
+    const int INFO_W = 32;
+    int graph_w = width - (INFO_W + 4);
+    if (graph_w < 10) graph_w = 10;
+
+    double curr_rx = netmon_get_curr_rx();
+    double curr_tx = netmon_get_curr_tx();
+    uint64_t disp_rx = netmon_get_disp_rx();
+    uint64_t disp_tx = netmon_get_disp_tx();
+
+    char down_rate[32], up_rate[32];
+    char down_bits[32], up_bits[32];
+    char down_tot[32], up_tot[32];
+
+    format_iec_rate(down_rate, sizeof(down_rate), curr_rx);
+    format_bits_rate(down_bits, sizeof(down_bits), curr_rx);
+    format_iec_bytes(down_tot, sizeof(down_tot), (double)disp_rx);
+
+    format_iec_rate(up_rate, sizeof(up_rate), curr_tx);
+    format_bits_rate(up_bits, sizeof(up_bits), curr_tx);
+    format_iec_bytes(up_tot, sizeof(up_tot), (double)disp_tx);
+
+    char info_lines[7][256];
+    snprintf(info_lines[0], sizeof(info_lines[0]),
+             CLR_BORDER "╭─" CLR_RED "▲ upload" CLR_BORDER "─────────────────────╮" CLR_RESET);
+    snprintf(info_lines[1], sizeof(info_lines[1]),
+             CLR_BORDER "│ " CLR_RED "▲" CLR_RESET " %-10s " CLR_MUTED "%-15s" CLR_BORDER "│" CLR_RESET,
+             up_rate, up_bits);
+    snprintf(info_lines[2], sizeof(info_lines[2]),
+             CLR_BORDER "│ " CLR_MUTED "Total: " CLR_BOLD_WHITE "%-21s" CLR_BORDER "│" CLR_RESET,
+             up_tot);
+    snprintf(info_lines[3], sizeof(info_lines[3]),
+             CLR_BORDER "│                              │" CLR_RESET);
+    snprintf(info_lines[4], sizeof(info_lines[4]),
+             CLR_BORDER "│ " CLR_GREEN "▼" CLR_RESET " %-10s " CLR_MUTED "%-15s" CLR_BORDER "│" CLR_RESET,
+             down_rate, down_bits);
+    snprintf(info_lines[5], sizeof(info_lines[5]),
+             CLR_BORDER "│ " CLR_MUTED "Total: " CLR_BOLD_WHITE "%-21s" CLR_BORDER "│" CLR_RESET,
+             down_tot);
+    snprintf(info_lines[6], sizeof(info_lines[6]),
+             CLR_BORDER "╰─" CLR_GREEN "▼ download" CLR_BORDER "───────────────────╯" CLR_RESET);
+
+    int samples = graph_w * 2;
+    double *data_rx = calloc((size_t)samples, sizeof(double));
+    double *data_tx = calloc((size_t)samples, sizeof(double));
+
+    if (data_rx && data_tx) {
+        int num_valid = (int)g_history_count;
+        if (num_valid > samples) num_valid = samples;
+        int empty_lead = samples - num_valid;
+
+        for (int i = empty_lead; i < samples; i++) {
+            int steps_from_latest = (num_valid - 1) - (i - empty_lead);
+            int h_idx = ((int)g_history_idx - 1 - steps_from_latest + NETMON_CHART_HISTORY_LEN * 2) % NETMON_CHART_HISTORY_LEN;
+            data_rx[i] = g_history_rx[h_idx];
+            data_tx[i] = g_history_tx[h_idx];
+        }
+
+        smooth_series(data_rx, samples, 2);
+        smooth_series(data_tx, samples, 2);
+
+        double max_seen_rx = 0.0, max_seen_tx = 0.0;
+        for (int i = 0; i < samples; i++) {
+            if (data_rx[i] > max_seen_rx) max_seen_rx = data_rx[i];
+            if (data_tx[i] > max_seen_tx) max_seen_tx = data_tx[i];
+        }
+
+        if (max_seen_rx > g_peak_rx) g_peak_rx = max_seen_rx;
+        else {
+            g_peak_rx = g_peak_rx * 0.95 + max_seen_rx * 0.05;
+            if (g_peak_rx < CHART_MIN_SCALE) g_peak_rx = CHART_MIN_SCALE;
+        }
+
+        if (max_seen_tx > g_peak_tx) g_peak_tx = max_seen_tx;
+        else {
+            g_peak_tx = g_peak_tx * 0.95 + max_seen_tx * 0.05;
+            if (g_peak_tx < CHART_MIN_SCALE) g_peak_tx = CHART_MIN_SCALE;
+        }
+    }
+
+    double peak_rx = g_peak_rx;
+    double peak_tx = g_peak_tx;
+
+    for (int r = 0; r < 7; r++) {
+        char buf[1024];
+        int off = snprintf(buf, sizeof(buf), "  ");
+
+        if (r < 3) {
+            int horizon = r;
+            int cur_high = (int)round(100.0 * (3 - horizon) / 3.0);
+            int cur_low  = (int)round(100.0 * (3 - (horizon + 1)) / 3.0);
+            int clamp_min = (horizon == 2) ? 1 : 0;
+
+            off += snprintf(buf + off, sizeof(buf) - off, "%s", CLR_RED);
+            for (int col = 0; col < graph_w && data_tx; col++) {
+                double vl = (data_tx[col * 2] / peak_tx) * 100.0;
+                double vr = (data_tx[col * 2 + 1] / peak_tx) * 100.0;
+                int res[2];
+                for (int a = 0; a < 2; a++) {
+                    double v = (a == 0) ? vl : vr;
+                    if (v >= cur_high) res[a] = 4;
+                    else if (v <= cur_low) res[a] = clamp_min;
+                    else {
+                        int lvl = (int)round((v - cur_low) * 4.0 / (cur_high - cur_low) + 0.1);
+                        if (lvl < clamp_min) lvl = clamp_min;
+                        if (lvl > 4) lvl = 4;
+                        res[a] = lvl;
+                    }
+                }
+                off += snprintf(buf + off, sizeof(buf) - off, "%s", BRAILLE_UP[res[0] * 5 + res[1]]);
+            }
+        } else {
+            int horizon = 3 - (r - 3);
+            int cur_high = (int)round(100.0 * (4 - horizon) / 4.0);
+            int cur_low  = (int)round(100.0 * (4 - (horizon + 1)) / 4.0);
+            int clamp_min = (horizon == 3) ? 1 : 0;
+
+            off += snprintf(buf + off, sizeof(buf) - off, "%s", CLR_GREEN);
+            for (int col = 0; col < graph_w && data_rx; col++) {
+                double vl = (data_rx[col * 2] / peak_rx) * 100.0;
+                double vr = (data_rx[col * 2 + 1] / peak_rx) * 100.0;
+                int res[2];
+                for (int a = 0; a < 2; a++) {
+                    double v = (a == 0) ? vl : vr;
+                    if (v >= cur_high) res[a] = 4;
+                    else if (v <= cur_low) res[a] = clamp_min;
+                    else {
+                        int lvl = (int)round((v - cur_low) * 4.0 / (cur_high - cur_low) + 0.1);
+                        if (lvl < clamp_min) lvl = clamp_min;
+                        if (lvl > 4) lvl = 4;
+                        res[a] = lvl;
+                    }
+                }
+                off += snprintf(buf + off, sizeof(buf) - off, "%s", BRAILLE_DOWN[res[0] * 5 + res[1]]);
+            }
+        }
+
+        off += snprintf(buf + off, sizeof(buf) - off, "%s  %s", CLR_RESET, info_lines[r]);
+        snprintf(lines[r], sizeof(lines[r]), "%s", buf);
+        pad_to_width(lines[r], sizeof(lines[r]), width);
+    }
+
+    free(data_rx);
+    free(data_tx);
+
+    pthread_mutex_unlock(&g_mutex);
+    return 7;
+}
+
+int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int scroll_offset, bool is_active) {
+    pthread_mutex_lock(&g_mutex);
+
+    int line_idx = 0;
+    const char *ind = g_sort_descending ? "▼" : "▲";
+
+    // Column widths fitting width cleanly
+    int pid_w   = 6;
+    int conn_w  = 4;
+    int down_w  = 9;
+    int up_w    = 9;
+    int rx_w    = 8;
+    int tx_w    = 8;
+    int meter_w = 8;
+    int fixed   = 2 + pid_w + 1 + conn_w + 1 + down_w + 1 + up_w + 1 + rx_w + 1 + tx_w + 2 + meter_w + 2;
+    int name_w  = width - fixed;
+    if (name_w < 14) name_w = 14;
+
+    char pid_hdr[16], down_hdr[16], up_hdr[16], rx_hdr[16], tx_hdr[16], conn_hdr[16];
+    snprintf(pid_hdr, sizeof(pid_hdr), "%s%s", "PID", g_sort_by == NET_SORT_PID ? ind : "");
+    snprintf(conn_hdr, sizeof(conn_hdr), "%s%s", "CONN", g_sort_by == NET_SORT_CONNS ? ind : "");
+    snprintf(down_hdr, sizeof(down_hdr), "%s%s", "DOWN/s", g_sort_by == NET_SORT_DOWN_RATE ? ind : "");
+    snprintf(up_hdr, sizeof(up_hdr), "%s%s", "UP/s", g_sort_by == NET_SORT_UP_RATE ? ind : "");
+    snprintf(rx_hdr, sizeof(rx_hdr), "%s%s", "TOT RX", g_sort_by == NET_SORT_TOTAL_RX ? ind : "");
+    snprintf(tx_hdr, sizeof(tx_hdr), "%s%s", "TOT TX", g_sort_by == NET_SORT_TOTAL_TX ? ind : "");
+
+    // Header matching dashboard style
+    snprintf(lines[line_idx++], 1024,
+             "  %s%-*s %-*.*s %*s %*s %*s %*s %*s  IN ↹ OUT\033[0m",
+             is_active ? "\033[1;36m" : "\033[1;37m",
+             pid_w, pid_hdr, name_w, name_w, "PROCESS", conn_w, conn_hdr,
+             down_w, down_hdr, up_w, up_hdr, rx_w, rx_hdr, tx_w, tx_hdr);
+
+    // Separator rule
+    char sep[512] = {0};
+    int soff = snprintf(sep, sizeof(sep), "  ");
+    for (int i = 2; i < width && soff < (int)sizeof(sep) - 4; i++) {
+        soff += snprintf(sep + soff, sizeof(sep) - soff, "─");
+    }
+    snprintf(lines[line_idx++], 1024, "%s%s\033[0m", is_active ? "\033[1;36m" : "\033[0;37m", sep);
+
+    // Compute max rates for activity meter
+    double max_rx = 1024.0, max_tx = 1024.0;
+    for (size_t i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].rate_rx > max_rx) max_rx = g_procs[i].rate_rx;
+        if (g_procs[i].rate_tx > max_tx) max_tx = g_procs[i].rate_tx;
+    }
+
+    int visible = max_lines - 3;
+    if (visible < 1) visible = 1;
+
+    for (int i = 0; i < visible; i++) {
+        int idx = scroll_offset + i;
+        if (idx < (int)g_proc_count) {
+            InternalProcessRecord *p = &g_procs[idx];
+            bool is_sel = (idx == g_selected_index && is_active);
+
+            char s_down[32], s_up[32], s_rx[32], s_tx[32];
+            format_iec_rate(s_down, sizeof(s_down), p->rate_rx);
+            format_iec_rate(s_up, sizeof(s_up), p->rate_tx);
+
+            uint64_t disp_r = g_show_lifetime_totals ? p->total_rx : p->session_rx;
+            uint64_t disp_t = g_show_lifetime_totals ? p->total_tx : p->session_tx;
+            format_iec_bytes(s_rx, sizeof(s_rx), (double)disp_r);
+            format_iec_bytes(s_tx, sizeof(s_tx), (double)disp_t);
+
+            // Activity meter (half rx green, half tx red)
+            int half_m = meter_w / 2;
+            char meter_rx[32] = {0}, meter_tx[32] = {0};
+            int rx_blocks = (int)round((p->rate_rx / max_rx) * half_m);
+            int tx_blocks = (int)round((p->rate_tx / max_tx) * half_m);
+            if (rx_blocks > half_m) rx_blocks = half_m;
+            if (tx_blocks > half_m) tx_blocks = half_m;
+
+            int mroff = 0;
+            for (int k = 0; k < half_m - rx_blocks; k++) mroff += sprintf(meter_rx + mroff, " ");
+            for (int k = 0; k < rx_blocks; k++) mroff += sprintf(meter_rx + mroff, "%s", get_rate_block(p->rate_rx / max_rx));
+
+            int mtoff = 0;
+            for (int k = 0; k < tx_blocks; k++) mtoff += sprintf(meter_tx + mtoff, "%s", get_rate_block(p->rate_tx / max_tx));
+            for (int k = 0; k < half_m - tx_blocks; k++) mtoff += sprintf(meter_tx + mtoff, " ");
+
+            snprintf(lines[line_idx++], 1024,
+                     "  %s%-*d %-*.*s %*d %*s %*s %*s %*s  %s%s%s%s%s",
+                     is_sel ? CLR_SEL_BG : "",
+                     pid_w, p->pid,
+                     name_w, name_w, p->name,
+                     conn_w, p->conns,
+                     down_w, s_down,
+                     up_w, s_up,
+                     rx_w, s_rx,
+                     tx_w, s_tx,
+                     CLR_GREEN, meter_rx,
+                     CLR_RED, meter_tx,
+                     CLR_RESET);
+        } else {
+            snprintf(lines[line_idx++], 1024, "  \033[38;5;240m--\033[0m");
+        }
+    }
+
+    snprintf(lines[line_idx++], 1024, "\033[0;37m%s\033[0m", sep);
+
+    for (int k = 0; k < line_idx; k++) {
+        pad_to_width(lines[k], 1024, width);
+    }
+
+    pthread_mutex_unlock(&g_mutex);
+    return line_idx;
+}
+
+int netmon_render_socket_drawer(char lines[][1024], int max_lines, int width) {
+    if (!g_detail_open) return 0;
+    pthread_mutex_lock(&g_mutex);
+
+    int line_idx = 0;
+    const char *sel_name = (g_selected_index < (int)g_proc_count) ? g_procs[g_selected_index].name : "";
+    pid_t sel_pid = (g_selected_index < (int)g_proc_count) ? g_procs[g_selected_index].pid : 0;
+
+    char title[512];
+    int toff = snprintf(title, sizeof(title), "  \033[1;36m┌── Sockets: %s (PID %d) ", sel_name, sel_pid);
+    for (int i = term_display_width(title); i < width - 1 && toff < (int)sizeof(title) - 8; i++) {
+        toff += snprintf(title + toff, sizeof(title) - toff, "─");
+    }
+    snprintf(title + toff, sizeof(title) - toff, "┐\033[0m");
+    snprintf(lines[line_idx++], 1024, "%s", title);
+
+    int visible_sockets = g_socket_count > 5 ? 5 : (int)g_socket_count;
+    if (visible_sockets == 0) {
+        char row[512];
+        snprintf(row, sizeof(row), "  \033[1;36m│\033[0m \033[38;5;245mNo active external TCP/UDP connections reported.\033[0m");
+        pad_to_width(row, sizeof(row), width - 1);
+        int rlen = (int)strlen(row);
+        snprintf(row + rlen, sizeof(row) - rlen, "\033[1;36m│\033[0m");
+        snprintf(lines[line_idx++], 1024, "%s", row);
+    } else {
+        char hdr[512];
+        snprintf(hdr, sizeof(hdr), "  \033[1;36m│\033[0m \033[1;37m%-4s %-24s %-24s %-12s\033[0m",
+                 "PROT", "LOCAL", "REMOTE", "STATE");
+        pad_to_width(hdr, sizeof(hdr), width - 1);
+        int hlen = (int)strlen(hdr);
+        snprintf(hdr + hlen, sizeof(hdr) - hlen, "\033[1;36m│\033[0m");
+        snprintf(lines[line_idx++], 1024, "%s", hdr);
+
+        for (int i = 0; i < visible_sockets && line_idx < max_lines - 1; i++) {
+            NetSocketDetail *sd = &g_sockets[i];
+            char loc[32], rem[32];
+            snprintf(loc, sizeof(loc), "%s", sd->local);
+            snprintf(rem, sizeof(rem), "%s", sd->remote);
+
+            char row[512];
+            snprintf(row, sizeof(row), "  \033[1;36m│\033[0m \033[38;5;250m%-4s %-24.24s %-24.24s %-12.12s\033[0m",
+                     sd->proto, loc, rem, sd->state);
+            pad_to_width(row, sizeof(row), width - 1);
+            int rlen = (int)strlen(row);
+            snprintf(row + rlen, sizeof(row) - rlen, "\033[1;36m│\033[0m");
+            snprintf(lines[line_idx++], 1024, "%s", row);
+        }
+    }
+
+    char bottom[512];
+    int boff = snprintf(bottom, sizeof(bottom), "  \033[1;36m└");
+    for (int i = 3; i < width - 1 && boff < (int)sizeof(bottom) - 8; i++) {
+        boff += snprintf(bottom + boff, sizeof(bottom) - boff, "─");
+    }
+    snprintf(bottom + boff, sizeof(bottom) - boff, "┘\033[0m");
+    snprintf(lines[line_idx++], 1024, "%s", bottom);
+
+    for (int k = 0; k < line_idx; k++) {
+        pad_to_width(lines[k], 1024, width);
+    }
+
+    pthread_mutex_unlock(&g_mutex);
+    return line_idx;
+}

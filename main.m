@@ -1,6 +1,6 @@
 //
 //  main.m
-//  xnumemtop — live volume, memory, CPU and process monitor for macOS
+//  xnutop — live volume, memory, CPU, process and network monitor for macOS
 //
 
 #import <Foundation/Foundation.h>
@@ -26,6 +26,8 @@
 #import <time.h>
 #import <math.h>
 #import <ctype.h>
+#import <pthread.h>
+#include "netmon.h"
 
 // ---------------------------------------------------------------------------
 // Forward declarations for private IOHIDEvent APIs (temperature sensors)
@@ -53,6 +55,8 @@ typedef enum {
     SEC_CPU_CORES,
     SEC_CPU_GRAPH,
     SEC_PROC,
+    SEC_NET_CHART,
+    SEC_NET_PROC,
     SEC_COUNT
 } SectionIndex;
 
@@ -61,7 +65,9 @@ static const char *kSectionNames[SEC_COUNT] = {
     "🧠 Memory :: RAM Monitor",
     "🟪 CPU :: Core Usage Monitor",
     "🟣 CPU :: Activity Graph",
-    "🔶 PROC :: Processes Monitor"
+    "🔶 PROC :: Processes Monitor",
+    "🌐 NET :: Bandwidth Monitor",
+    "📡 NET :: Network Processes & Sockets"
 };
 
 #define MAX_CORES 64
@@ -94,6 +100,7 @@ static char g_search_query[64] = {0};
 static int g_proc_sort_col = 0; // 0: CPU%, 1: MEM%, 2: PID, 3: NAME
 static int g_proc_sort_asc = 0; // 0: desc, 1: asc
 static int g_proc_scroll = 0;
+static int g_net_proc_scroll = 0;
 static int g_proc_selected = 0;
 static int g_view_scroll = 0;
 
@@ -148,14 +155,23 @@ static void handle_winch(int sig) {
 }
 
 static void get_terminal_size(int *out_cols, int *out_rows) {
+    const char *colStr = getenv("COLUMNS");
+    const char *rowStr = getenv("LINES");
+    if (colStr && rowStr) {
+        int c = atoi(colStr);
+        int r = atoi(rowStr);
+        if (c > 0 && r > 0) {
+            *out_cols = c;
+            *out_rows = r;
+            return;
+        }
+    }
     struct winsize ws;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
         *out_cols = ws.ws_col;
         *out_rows = ws.ws_row;
         return;
     }
-    const char *colStr = getenv("COLUMNS");
-    const char *rowStr = getenv("LINES");
     *out_cols = colStr ? atoi(colStr) : 80;
     *out_rows = rowStr ? atoi(rowStr) : 24;
     if (*out_cols < 40) *out_cols = 80;
@@ -843,22 +859,49 @@ static void collect_processes(uint64_t total_ram) {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
-#define MAX_BUFFER_LINES 160
-#define LINE_BUFFER_LEN 1024
+#define MAX_BUFFER_LINES 512
+#define LINE_BUFFER_LEN 2048
+
+static char g_left_lines[MAX_BUFFER_LINES][LINE_BUFFER_LEN];
+static int  g_left_line_count = 0;
+
+static char g_right_lines[MAX_BUFFER_LINES][LINE_BUFFER_LEN];
+static int  g_right_line_count = 0;
 
 static char g_render_lines[MAX_BUFFER_LINES][LINE_BUFFER_LEN];
-static int g_total_render_lines = 0;
-static int g_sec_start[SEC_COUNT];
-static int g_sec_end[SEC_COUNT];
+static int  g_total_render_lines = 0;
 
-static void buf_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void buf_line(const char *fmt, ...) {
-    if (g_total_render_lines >= MAX_BUFFER_LINES) return;
+static int  g_sec_start[SEC_COUNT];
+static int  g_sec_end[SEC_COUNT];
+
+static void buf_left_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void buf_left_line(const char *fmt, ...) {
+    if (g_left_line_count >= MAX_BUFFER_LINES) return;
     va_list args;
     va_start(args, fmt);
-    vsnprintf(g_render_lines[g_total_render_lines], LINE_BUFFER_LEN, fmt, args);
+    vsnprintf(g_left_lines[g_left_line_count++], LINE_BUFFER_LEN, fmt, args);
     va_end(args);
-    g_total_render_lines++;
+}
+
+static void buf_right_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void buf_right_line(const char *fmt, ...) {
+    if (g_right_line_count >= MAX_BUFFER_LINES) return;
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(g_right_lines[g_right_line_count++], LINE_BUFFER_LEN, fmt, args);
+    va_end(args);
+}
+
+static void pad_line_to_width(char *line, size_t maxlen, int target_width) {
+    int cur_w = term_display_width(line);
+    if (cur_w < target_width) {
+        int off = (int)strlen(line);
+        int needed = target_width - cur_w;
+        for (int i = 0; i < needed && off < (int)maxlen - 1; i++) {
+            line[off++] = ' ';
+        }
+        line[off] = '\0';
+    }
 }
 
 static const int kLeftMask[5]  = { 0, 0x40, 0x44, 0x46, 0x47 };
@@ -923,44 +966,44 @@ static void append_bar(char *buf, size_t maxlen, double pct, int width, int tren
     snprintf(buf + off, maxlen - off, "\033[0m");
 }
 
-static void draw_section_header(SectionIndex idx, int width) {
+static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex idx, int width) {
     bool active = (g_current_section == idx);
     const char *title = kSectionNames[idx];
-    int len = (int)strlen(title) + 2;
+    int title_width = term_display_width(title);
 
     if (active) {
-        int remaining = width - len - 16;
-        if (remaining < 2) remaining = 2;
-        buf_line("\x1b[47;30;1m  ▶ %s %-*s[ACTIVE] ◀\x1b[0m", title, remaining, "");
+        int remaining = width - 14 - title_width;
+        if (remaining < 1) remaining = 1;
+        snprintf(buf, maxlen, "\x1b[47;30;1m  ▶ %s%*s[ACTIVE] ◀\x1b[0m", title, remaining, "");
     } else {
-        int remaining = width - len - 4;
-        if (remaining < 2) remaining = 2;
-        buf_line("\x1b[48;5;236;1;37m    %s %-*s\x1b[0m", title, remaining, "");
+        int remaining = width - 4 - title_width;
+        if (remaining < 1) remaining = 1;
+        snprintf(buf, maxlen, "\x1b[48;5;236;1;37m    %s%*s\x1b[0m", title, remaining, "");
     }
 }
 
 static void draw_hint_box(int sepWidth) {
-    char border[256] = {0};
+    char border[512] = {0};
     int off = snprintf(border, sizeof(border), "  \033[1;36m┌── Memory Breakdown Guide ('?' to hide) ");
     for (int i = 41; i < sepWidth && off < (int)sizeof(border) - 16; i++) {
         off += snprintf(border + off, sizeof(border) - off, "─");
     }
     snprintf(border + off, sizeof(border) - off, "┐\033[0m");
-    buf_line("%s", border);
+    buf_left_line("%s", border);
 
-    buf_line("  \033[1;36m│\033[0m \033[1;37m• AVAILABLE:\033[0m \033[38;5;250mMemory ready for apps without disk paging.                   \033[1;36m│\033[0m");
-    buf_line("  \033[1;36m│\033[0m   \033[38;5;245mFormula: AVAILABLE = FREE + CACHED                                       \033[1;36m│\033[0m");
-    buf_line("  \033[1;36m│\033[0m \033[1;37m• CACHED:   \033[0m \033[38;5;250mFiles and purgeable data kept in RAM for speed.              \033[1;36m│\033[0m");
-    buf_line("  \033[1;36m│\033[0m   \033[38;5;245mmacOS frees this instantaneously when apps need memory.                  \033[1;36m│\033[0m");
-    buf_line("  \033[1;36m│\033[0m \033[1;37m• FREE:     \033[0m \033[38;5;250mCompletely unallocated RAM with no data stored.              \033[1;36m│\033[0m");
-    buf_line("  \033[1;36m│\033[0m   \033[38;5;245mmacOS keeps this low (unused RAM is wasted RAM).                         \033[1;36m│\033[0m");
+    buf_left_line("  \033[1;36m│\033[0m \033[1;37m• AVAILABLE:\033[0m \033[38;5;250mMemory ready for apps without disk paging.       \033[1;36m│\033[0m");
+    buf_left_line("  \033[1;36m│\033[0m   \033[38;5;245mFormula: AVAILABLE = FREE + CACHED                           \033[1;36m│\033[0m");
+    buf_left_line("  \033[1;36m│\033[0m \033[1;37m• CACHED:   \033[0m \033[38;5;250mFiles and purgeable data kept in RAM for speed.  \033[1;36m│\033[0m");
+    buf_left_line("  \033[1;36m│\033[0m   \033[38;5;245mmacOS frees this instantaneously when apps need memory.      \033[1;36m│\033[0m");
+    buf_left_line("  \033[1;36m│\033[0m \033[1;37m• FREE:     \033[0m \033[38;5;250mCompletely unallocated RAM with no data stored.  \033[1;36m│\033[0m");
+    buf_left_line("  \033[1;36m│\033[0m   \033[38;5;245mmacOS keeps this low (unused RAM is wasted RAM).             \033[1;36m│\033[0m");
 
     off = snprintf(border, sizeof(border), "  \033[1;36m└");
     for (int i = 1; i < sepWidth && off < (int)sizeof(border) - 16; i++) {
         off += snprintf(border + off, sizeof(border) - off, "─");
     }
     snprintf(border + off, sizeof(border) - off, "┘\033[0m");
-    buf_line("%s", border);
+    buf_left_line("%s", border);
 }
 
 static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVols, NSUInteger prevVolCount,
@@ -968,31 +1011,43 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
                        CpuGpuSnapshot *cg, int cols, int rows) {
     compute_volume_trends(vols, volCount, prevVols, prevVolCount);
 
-    int sepWidth = cols > 82 ? cols - 4 : 76;
-    int barWidth = sepWidth > 80 ? 28 : 22;
+    bool dual_pane = (cols >= 120);
+    int left_w = dual_pane ? ((cols >= 180) ? 82 : 80) : cols;
+    int right_w = dual_pane ? (cols - left_w - 3) : cols;
+    if (right_w < 50 && dual_pane) right_w = 50;
 
-    char sepStr[256];
+    int sepLeftWidth = left_w > 82 ? left_w - 4 : 76;
+    int barLeftWidth = 20;
+
+    char sepLeftStr[512];
     int soff = 0;
-    for (int i = 0; i < sepWidth && soff < (int)sizeof(sepStr) - 4; i++) {
-        soff += snprintf(sepStr + soff, sizeof(sepStr) - soff, "─");
+    for (int i = 0; i < sepLeftWidth && soff < (int)sizeof(sepLeftStr) - 4; i++) {
+        soff += snprintf(sepLeftStr + soff, sizeof(sepLeftStr) - soff, "─");
     }
 
+    g_left_line_count = 0;
+    g_right_line_count = 0;
     g_total_render_lines = 0;
 
-    // -----------------------------------------------------------------------
-    // Section 0: 💽 Volumes :: Disk Monitor
-    // -----------------------------------------------------------------------
-    g_sec_start[SEC_VOLUMES] = g_total_render_lines;
-    draw_section_header(SEC_VOLUMES, cols);
+    char hdr[LINE_BUFFER_LEN];
 
-    buf_line("  %s%-18s %9s %9s %11s  %s\033[0m",
-             g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[1;37m",
-             "VOLUME", "USED", "FREE", "TOTAL", "USAGE");
-    buf_line("  %s%s\033[0m",
-             g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[0;37m", sepStr);
+    // -----------------------------------------------------------------------
+    // LEFT PANE: System Monitor
+    // -----------------------------------------------------------------------
+
+    // Section 0: 💽 Volumes :: Disk Monitor
+    g_sec_start[SEC_VOLUMES] = g_left_line_count;
+    draw_section_header_to_buf(hdr, sizeof(hdr), SEC_VOLUMES, left_w);
+    buf_left_line("%s", hdr);
+
+    buf_left_line("  %s%-18s %9s %9s %11s  %s\033[0m",
+                  g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[1;37m",
+                  "VOLUME", "USED", "FREE", "TOTAL", "USAGE");
+    buf_left_line("  %s%s\033[0m",
+                  g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[0;37m", sepLeftStr);
 
     if (volCount == 0) {
-        buf_line("  \033[1;33mNo volumes found under /Volumes\033[0m");
+        buf_left_line("  \033[1;33mNo volumes found under /Volumes\033[0m");
     } else {
         for (NSUInteger i = 0; i < volCount; i++) {
             VolumeInfo v = vols[i];
@@ -1005,30 +1060,29 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
                      [[humanBytes(v.used) stringByAppendingString:@""] UTF8String],
                      [[humanBytes(v.freeSpace) stringByAppendingString:@""] UTF8String],
                      [[humanBytes(v.total) stringByAppendingString:@""] UTF8String]);
-            append_bar(line, sizeof(line), v.pctUsed, barWidth, v.trend);
+            append_bar(line, sizeof(line), v.pctUsed, barLeftWidth, v.trend);
             int loff = (int)strlen(line);
             snprintf(line + loff, sizeof(line) - loff, " %5.1f%%", v.pctUsed);
-            buf_line("%s", line);
+            buf_left_line("%s", line);
         }
     }
-    buf_line("  \033[0;37m%s\033[0m", sepStr);
-    g_sec_end[SEC_VOLUMES] = g_total_render_lines - 1;
-    buf_line("");
+    buf_left_line("  \033[0;37m%s\033[0m", sepLeftStr);
+    g_sec_end[SEC_VOLUMES] = g_left_line_count - 1;
+    buf_left_line("");
 
-    // -----------------------------------------------------------------------
     // Section 1: 🧠 Memory :: RAM Monitor
-    // -----------------------------------------------------------------------
-    g_sec_start[SEC_MEMORY] = g_total_render_lines;
-    draw_section_header(SEC_MEMORY, cols);
+    g_sec_start[SEC_MEMORY] = g_left_line_count;
+    draw_section_header_to_buf(hdr, sizeof(hdr), SEC_MEMORY, left_w);
+    buf_left_line("%s", hdr);
 
     MemoryRow memRows[5];
     compute_memory_rows(mem, prevMem, memRows);
 
-    buf_line("  %s%-18s %9s %9s %11s  %s\033[0m",
-             g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[1;37m",
-             "MEMORY", "SIZE", "", "TOTAL", "USAGE");
-    buf_line("  %s%s\033[0m",
-             g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[0;37m", sepStr);
+    buf_left_line("  %s%-18s %9s %9s %11s  %s\033[0m",
+                  g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[1;37m",
+                  "MEMORY", "SIZE", "", "TOTAL", "USAGE");
+    buf_left_line("  %s%s\033[0m",
+                  g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[0;37m", sepLeftStr);
 
     for (int i = 0; i < 5; i++) {
         MemoryRow r = memRows[i];
@@ -1038,41 +1092,40 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
                  [[humanMemBytes(r.size) stringByAppendingString:@""] UTF8String],
                  "",
                  [[humanMemBytes(r.total) stringByAppendingString:@""] UTF8String]);
-        append_bar(line, sizeof(line), r.pct, barWidth, r.trend);
+        append_bar(line, sizeof(line), r.pct, barLeftWidth, r.trend);
         int loff = (int)strlen(line);
         snprintf(line + loff, sizeof(line) - loff, " %5.1f%%", r.pct);
-        buf_line("%s", line);
+        buf_left_line("%s", line);
     }
-    buf_line("  \033[0;37m%s\033[0m", sepStr);
+    buf_left_line("  \033[0;37m%s\033[0m", sepLeftStr);
 
     if (g_show_hint) {
-        draw_hint_box(sepWidth);
+        draw_hint_box(sepLeftWidth);
     }
-    g_sec_end[SEC_MEMORY] = g_total_render_lines - 1;
-    buf_line("");
+    g_sec_end[SEC_MEMORY] = g_left_line_count - 1;
+    buf_left_line("");
 
-    // -----------------------------------------------------------------------
     // Section 2: 🟪 CPU :: Core Usage Monitor
-    // -----------------------------------------------------------------------
-    g_sec_start[SEC_CPU_CORES] = g_total_render_lines;
-    draw_section_header(SEC_CPU_CORES, cols);
+    g_sec_start[SEC_CPU_CORES] = g_left_line_count;
+    draw_section_header_to_buf(hdr, sizeof(hdr), SEC_CPU_CORES, left_w);
+    buf_left_line("%s", hdr);
 
-    buf_line("  %s%-8s %-13s %-8s   %-14s  %s\033[0m",
-             g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[1;37m",
-             "CPU|GPU", "TYPE", "TEMP(°F)", "STATS", "USAGE");
-    buf_line("  %s%s\033[0m",
-             g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[0;37m", sepStr);
+    buf_left_line("  %s%-8s %-13s %-8s   %-14s  %s\033[0m",
+                  g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[1;37m",
+                  "CPU|GPU", "TYPE", "TEMP(°F)", "STATS", "USAGE");
+    buf_left_line("  %s%s\033[0m",
+                  g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[0;37m", sepLeftStr);
 
-    // 1. TOTAL row
+    // TOTAL row
     {
         char line[LINE_BUFFER_LEN];
         snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %-14s  ",
                  "TOTAL", "---", color_for_temp(cg->total_temp_f), cg->total_temp_f, cg->total_stats);
-        append_cpu_bar(line, sizeof(line), cg->total_cpu_pct, barWidth);
+        append_cpu_bar(line, sizeof(line), cg->total_cpu_pct, barLeftWidth);
         int loff = (int)strlen(line);
         snprintf(line + loff, sizeof(line) - loff, " %s%5.1f%%\033[0m",
                  color_for_cpu_pct(cg->total_cpu_pct), cg->total_cpu_pct);
-        buf_line("%s", line);
+        buf_left_line("%s", line);
     }
 
     // Cores rows
@@ -1081,16 +1134,15 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         snprintf(coreName, sizeof(coreName), "C%d", cg->cores[i].core_index);
 
         char line[LINE_BUFFER_LEN];
-        // Note: sparkline has 8 visual columns. Follow with 6 spaces padding + 2 separator spaces = 8 spaces!
         snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %s%s\033[0m        ",
                  coreName, cg->cores[i].type_name,
                  color_for_temp(cg->cores[i].temp_f), cg->cores[i].temp_f,
                  color_for_cpu_pct(cg->cores[i].cpu_pct), cg->cores[i].sparkline);
-        append_cpu_bar(line, sizeof(line), cg->cores[i].cpu_pct, barWidth);
+        append_cpu_bar(line, sizeof(line), cg->cores[i].cpu_pct, barLeftWidth);
         int loff = (int)strlen(line);
         snprintf(line + loff, sizeof(line) - loff, " %s%5.1f%%\033[0m",
                  color_for_cpu_pct(cg->cores[i].cpu_pct), cg->cores[i].cpu_pct);
-        buf_line("%s", line);
+        buf_left_line("%s", line);
     }
 
     // GPU row at bottom
@@ -1098,22 +1150,21 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         char line[LINE_BUFFER_LEN];
         snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %s  ",
                  "GPU", "---", color_for_temp(cg->gpu_temp_f), cg->gpu_temp_f, cg->gpu_stats);
-        append_cpu_bar(line, sizeof(line), cg->gpu_pct, barWidth);
+        append_cpu_bar(line, sizeof(line), cg->gpu_pct, barLeftWidth);
         int loff = (int)strlen(line);
         snprintf(line + loff, sizeof(line) - loff, " %s%5.1f%%\033[0m",
                  color_for_cpu_pct(cg->gpu_pct), cg->gpu_pct);
-        buf_line("%s", line);
+        buf_left_line("%s", line);
     }
 
-    buf_line("  \033[0;37m%s\033[0m", sepStr);
-    g_sec_end[SEC_CPU_CORES] = g_total_render_lines - 1;
-    buf_line("");
+    buf_left_line("  \033[0;37m%s\033[0m", sepLeftStr);
+    g_sec_end[SEC_CPU_CORES] = g_left_line_count - 1;
+    buf_left_line("");
 
-    // -----------------------------------------------------------------------
     // Section 3: 🟣 CPU :: Activity Graph
-    // -----------------------------------------------------------------------
-    g_sec_start[SEC_CPU_GRAPH] = g_total_render_lines;
-    draw_section_header(SEC_CPU_GRAPH, cols);
+    g_sec_start[SEC_CPU_GRAPH] = g_left_line_count;
+    draw_section_header_to_buf(hdr, sizeof(hdr), SEC_CPU_GRAPH, left_w);
+    buf_left_line("%s", hdr);
 
     const char *labels[4] = { " 100% ┤ ", "  75% ┤ ", "  50% ┤ ", "  25% ┤ " };
     for (int row = 3; row >= 0; row--) {
@@ -1137,7 +1188,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         }
         int loff = (int)strlen(line);
         snprintf(line + loff, sizeof(line) - loff, "\033[0m");
-        buf_line("%s", line);
+        buf_left_line("%s", line);
     }
     {
         char axis[256];
@@ -1147,17 +1198,16 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
             aoff += snprintf(axis + aoff, sizeof(axis) - aoff, "─");
         }
         snprintf(axis + aoff, sizeof(axis) - aoff, "\033[0m");
-        buf_line("%s", axis);
+        buf_left_line("%s", axis);
     }
-    buf_line("        60s ago                                                   Now");
-    g_sec_end[SEC_CPU_GRAPH] = g_total_render_lines - 1;
-    buf_line("");
+    buf_left_line("        60s ago                                                   Now");
+    g_sec_end[SEC_CPU_GRAPH] = g_left_line_count - 1;
+    buf_left_line("");
 
-    // -----------------------------------------------------------------------
     // Section 4: 🔶 PROC :: Processes Monitor
-    // -----------------------------------------------------------------------
-    g_sec_start[SEC_PROC] = g_total_render_lines;
-    draw_section_header(SEC_PROC, cols);
+    g_sec_start[SEC_PROC] = g_left_line_count;
+    draw_section_header_to_buf(hdr, sizeof(hdr), SEC_PROC, left_w);
+    buf_left_line("%s", hdr);
 
     const char *ind = g_proc_sort_asc ? "▲" : "▼";
     char pidHdr[32], nameHdr[32], cpuHdr[32], memHdr[32];
@@ -1174,11 +1224,11 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     if (g_proc_sort_col == 1) snprintf(memHdr, sizeof(memHdr), "   MEM%%%s", ind);
     else                      snprintf(memHdr, sizeof(memHdr), "    MEM%%");
 
-    buf_line("  %s%s %s %s %s       MEMORY\033[0m",
-             g_current_section == SEC_PROC ? "\033[1;36m" : "\033[1;37m",
-             pidHdr, nameHdr, cpuHdr, memHdr);
-    buf_line("  %s%s\033[0m",
-             g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m", sepStr);
+    buf_left_line("  %s%s %s %s %s       MEMORY\033[0m",
+                  g_current_section == SEC_PROC ? "\033[1;36m" : "\033[1;37m",
+                  pidHdr, nameHdr, cpuHdr, memHdr);
+    buf_left_line("  %s%s\033[0m",
+                  g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m", sepLeftStr);
 
     int visible_proc_rows = 10;
     if (g_proc_scroll < 0) g_proc_scroll = 0;
@@ -1198,13 +1248,131 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
                      pe.pid, pe.name, pe.cpu_pct, pe.mem_pct,
                      [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String],
                      is_selected ? "\033[0m" : "");
-            buf_line("%s", line);
+            buf_left_line("%s", line);
         } else {
-            buf_line("  \033[38;5;240m--\033[0m");
+            buf_left_line("  \033[38;5;240m--\033[0m");
         }
     }
-    buf_line("  \033[0;37m%s\033[0m", sepStr);
-    g_sec_end[SEC_PROC] = g_total_render_lines - 1;
+    buf_left_line("  \033[0;37m%s\033[0m", sepLeftStr);
+    g_sec_end[SEC_PROC] = g_left_line_count - 1;
+
+    // -----------------------------------------------------------------------
+    // RIGHT PANE: Network Monitor (Bandwidth chart + Processes + Sockets)
+    // -----------------------------------------------------------------------
+    if (dual_pane) {
+        // Section 5: 🌐 NET :: Bandwidth Monitor
+        g_sec_start[SEC_NET_CHART] = g_right_line_count;
+        draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_CHART, right_w);
+        buf_right_line("%s", hdr);
+
+        if (netmon_is_chart_shown()) {
+            char chart_lines[7][1024];
+            int clines = netmon_render_chart_lines(chart_lines, right_w);
+            for (int i = 0; i < clines; i++) {
+                buf_right_line("%s", chart_lines[i]);
+            }
+        }
+        g_sec_end[SEC_NET_CHART] = g_right_line_count - 1;
+        buf_right_line("");
+
+        // Section 6: 📡 NET :: Network Processes & Sockets
+        g_sec_start[SEC_NET_PROC] = g_right_line_count;
+        draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_PROC, right_w);
+        buf_right_line("%s", hdr);
+
+        if (netmon_is_drawer_open()) {
+            char drawer_lines[16][1024];
+            int dlines = netmon_render_socket_drawer(drawer_lines, 16, right_w);
+            for (int i = 0; i < dlines; i++) {
+                buf_right_line("%s", drawer_lines[i]);
+            }
+        }
+
+        int net_proc_rows = g_left_line_count - g_right_line_count - 2;
+        if (net_proc_rows < 10) net_proc_rows = 10;
+        if (net_proc_rows > 32) net_proc_rows = 32;
+
+        int total_net_procs = netmon_get_proc_count();
+        int sel_idx = netmon_get_selected_index();
+        int visible_net_rows = net_proc_rows - 3;
+        if (visible_net_rows < 1) visible_net_rows = 1;
+        if (sel_idx < g_net_proc_scroll) {
+            g_net_proc_scroll = sel_idx;
+        }
+        if (sel_idx >= g_net_proc_scroll + visible_net_rows) {
+            g_net_proc_scroll = sel_idx - visible_net_rows + 1;
+        }
+        if (g_net_proc_scroll < 0) g_net_proc_scroll = 0;
+        if (g_net_proc_scroll > total_net_procs - visible_net_rows && total_net_procs > visible_net_rows) {
+            g_net_proc_scroll = total_net_procs - visible_net_rows;
+        }
+
+        char proc_lines[64][1024];
+        int plines = netmon_render_proc_lines(proc_lines, net_proc_rows, right_w, g_net_proc_scroll, g_current_section == SEC_NET_PROC);
+        for (int i = 0; i < plines; i++) {
+            buf_right_line("%s", proc_lines[i]);
+        }
+        g_sec_end[SEC_NET_PROC] = g_right_line_count - 1;
+    } else {
+        // Fallback for very narrow terminals: append netmon sections after proc
+        g_sec_start[SEC_NET_CHART] = g_left_line_count;
+        draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_CHART, cols);
+        buf_left_line("%s", hdr);
+        if (netmon_is_chart_shown()) {
+            char chart_lines[7][1024];
+            int clines = netmon_render_chart_lines(chart_lines, cols);
+            for (int i = 0; i < clines; i++) buf_left_line("%s", chart_lines[i]);
+        }
+        g_sec_end[SEC_NET_CHART] = g_left_line_count - 1;
+        buf_left_line("");
+
+        g_sec_start[SEC_NET_PROC] = g_left_line_count;
+        draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_PROC, cols);
+        buf_left_line("%s", hdr);
+        if (netmon_is_drawer_open()) {
+            char drawer_lines[16][1024];
+            int dlines = netmon_render_socket_drawer(drawer_lines, 16, cols);
+            for (int i = 0; i < dlines; i++) buf_left_line("%s", drawer_lines[i]);
+        }
+        char proc_lines[64][1024];
+        int plines = netmon_render_proc_lines(proc_lines, 15, cols, g_net_proc_scroll, g_current_section == SEC_NET_PROC);
+        for (int i = 0; i < plines; i++) buf_left_line("%s", proc_lines[i]);
+        g_sec_end[SEC_NET_PROC] = g_left_line_count - 1;
+    }
+
+    // -----------------------------------------------------------------------
+    // COMPOSITOR: Side-by-Side Dual Pane Assembly
+    // -----------------------------------------------------------------------
+    if (dual_pane) {
+        int max_rows = g_left_line_count > g_right_line_count ? g_left_line_count : g_right_line_count;
+        g_total_render_lines = 0;
+        for (int r = 0; r < max_rows && g_total_render_lines < MAX_BUFFER_LINES; r++) {
+            char left_buf[LINE_BUFFER_LEN];
+            char right_buf[LINE_BUFFER_LEN];
+
+            if (r < g_left_line_count) {
+                snprintf(left_buf, sizeof(left_buf), "%s", g_left_lines[r]);
+            } else {
+                left_buf[0] = '\0';
+            }
+            pad_line_to_width(left_buf, sizeof(left_buf), left_w);
+
+            if (r < g_right_line_count) {
+                snprintf(right_buf, sizeof(right_buf), "%s", g_right_lines[r]);
+            } else {
+                right_buf[0] = '\0';
+            }
+            pad_line_to_width(right_buf, sizeof(right_buf), right_w);
+
+            snprintf(g_render_lines[g_total_render_lines++], LINE_BUFFER_LEN,
+                     "%s\033[38;5;238m │ \033[0m%s", left_buf, right_buf);
+        }
+    } else {
+        g_total_render_lines = 0;
+        for (int r = 0; r < g_left_line_count && g_total_render_lines < MAX_BUFFER_LINES; r++) {
+            snprintf(g_render_lines[g_total_render_lines++], LINE_BUFFER_LEN, "%s", g_left_lines[r]);
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Viewport Output & Screen Buffer Writing (Zero Runaway Scrolling)
@@ -1250,9 +1418,9 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         if (g_search_mode) {
             printf("\x1b[1;37m  🔍 Search PROC: %s█   \x1b[38;5;245m(Esc: cancel, Enter: apply)", g_search_query);
         } else if (g_show_hint) {
-            printf("\x1b[1;37m  [?] Help: \x1b[38;5;255mAVAILABLE = FREE + CACHED  |  CACHED = Reclaimable RAM  |  FREE = Unallocated  \x1b[38;5;245m('?' to close)");
+            printf("\x1b[1;37m  [?] Help: \x1b[38;5;255mAVAILABLE = FREE + CACHED | [←/→] Panes | [Tab] Section | [Enter] Sockets | [s] Sort | [t] Totals | [?] Hide");
         } else {
-            printf("\x1b[1;37m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [↑/↓] Nav/Scroll | [/] Search | [s] Sort | [?] Help | [q] Quit");
+            printf("\x1b[1;37m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [←/→] Panes | [↑/↓] Select | [s] Sort | [Enter] Sockets | [/] Search | [?] Help | [q] Quit");
         }
         fputs("\x1b[K\x1b[0m", stdout);
         fflush(stdout);
@@ -1261,7 +1429,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         for (int i = 0; i < g_total_render_lines; i++) {
             printf("%s\n", g_render_lines[i]);
         }
-        printf("\n  Tip: Press '?' for memory help | 'q' to quit\n");
+        printf("\n  Tip: [Tab/Shift+Tab] Hop Section | [←/→] Panes | [↑/↓] Select | [s] Sort | [Enter] Sockets | [?] Help | [q] Quit\n");
         fflush(stdout);
     }
 }
@@ -1271,7 +1439,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
 // ---------------------------------------------------------------------------
 static void print_usage(const char *prog) {
     printf(
-        "%s — live volume, memory, CPU & process monitor for macOS\n"
+        "%s — live volume, memory, CPU, process & network monitor for macOS\n"
         "\n"
         "USAGE:\n"
         "    %s [--interval SECONDS] [--help]\n"
@@ -1284,11 +1452,16 @@ static void print_usage(const char *prog) {
         "\n"
         "CONTROLS:\n"
         "    <Tab> / <Shift+Tab>    Hop between sections (highlighted border)\n"
-        "    <Up> / <Down>          Navigate processes in PROC or sections\n"
+        "    <Left> / <Right>       Jump between Left and Right Panes\n"
+        "    <Up> / <Down>          Navigate processes in PROC / NET_PROC or sections\n"
+        "    <Enter> / <Space>      Toggle Socket Inspection Drawer in NET_PROC\n"
+        "    s / S                  Cycle sort column in PROC / NET_PROC\n"
+        "    r / R                  Reverse sort order in active process table\n"
+        "    t / T                  Toggle Session vs Cumulative bandwidth totals\n"
+        "    g / G                  Toggle dual-band network graph\n"
         "    /                      Search and filter processes by name or PID\n"
         "    <Esc>                  Exit search mode\n"
-        "    s / S                  Cycle sort column in PROC (CPU, MEM, PID, NAME)\n"
-        "    ? or h                 Toggle memory guide (Available vs Cached vs Free)\n"
+        "    ? or h                 Toggle help guide (Available vs Cached vs Free)\n"
         "    q or Q                 Quit\n"
         "\n", prog, prog);
 }
@@ -1322,6 +1495,23 @@ static int parse_args(int argc, char **argv) {
 }
 
 // ---------------------------------------------------------------------------
+// Background Network Poller Thread
+// ---------------------------------------------------------------------------
+static pthread_t g_net_thread;
+static volatile bool g_net_running = false;
+
+static void *net_worker_thread(void *arg) {
+    (void)arg;
+    while (g_net_running && g_running) {
+        netmon_poll();
+        for (int i = 0; i < 15 && g_net_running && g_running; i++) {
+            usleep(100000); // 100ms * 15 = 1.5s
+        }
+    }
+    return NULL;
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 int main(int argc, char **argv) {
@@ -1350,6 +1540,16 @@ int main(int argc, char **argv) {
         collect_memory(&currMem);
         collect_cpu_gpu(&cg, currMem.used, currMem.total);
         collect_processes(currMem.total);
+
+        // Initialize and warm up network monitor
+        netmon_init();
+        netmon_poll();
+
+        if (!g_once) {
+            g_net_running = true;
+            pthread_create(&g_net_thread, NULL, net_worker_thread, NULL);
+        }
+
         usleep(150000); // 150ms
 
         bool first = true;
@@ -1374,6 +1574,11 @@ int main(int argc, char **argv) {
 
             // Collect processes
             collect_processes(currMem.total);
+
+            // In --once mode, perform one direct poll so network stats are filled
+            if (g_once) {
+                netmon_poll();
+            }
 
             // Render all sections
             render_all(vols, volCount, first ? NULL : prevVols, prevVolCount,
@@ -1440,10 +1645,15 @@ int main(int argc, char **argv) {
                                     g_current_section = SEC_PROC;
                                     g_search_mode = true;
                                     break;
-                                } else if (ch == 's' || ch == 'S') { // Sort: toggle between CPU% and MEM%
-                                    if (g_proc_sort_col == 0) g_proc_sort_col = 1;
-                                    else if (g_proc_sort_col == 1) g_proc_sort_col = 0;
-                                    else g_proc_sort_col = 0;
+                                } else if (ch == 's' || ch == 'S') { // Sort
+                                    if (g_current_section == SEC_NET_PROC) {
+                                        netmon_cycle_sort();
+                                    } else {
+                                        if (g_proc_sort_col == 0) g_proc_sort_col = 1;
+                                        else if (g_proc_sort_col == 1) g_proc_sort_col = 0;
+                                        else g_proc_sort_col = 0;
+                                        g_current_section = SEC_PROC;
+                                    }
                                     break;
                                 } else if (ch == 'c' || ch == 'C') { // Sort by CPU%
                                     if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
@@ -1466,7 +1676,27 @@ int main(int argc, char **argv) {
                                     g_current_section = SEC_PROC;
                                     break;
                                 } else if (ch == 'r' || ch == 'R') { // Reverse sort
-                                    g_proc_sort_asc = !g_proc_sort_asc;
+                                    if (g_current_section == SEC_NET_PROC) {
+                                        netmon_toggle_sort_dir();
+                                    } else {
+                                        g_proc_sort_asc = !g_proc_sort_asc;
+                                    }
+                                    break;
+                                } else if (ch == 't' || ch == 'T') { // Toggle totals
+                                    netmon_toggle_totals();
+                                    break;
+                                } else if (ch == 'g' || ch == 'G') { // Toggle network chart
+                                    netmon_toggle_chart();
+                                    break;
+                                } else if (ch == 'd' || ch == 'D' || ch == '\n' || ch == '\r') {
+                                    if (g_current_section == SEC_NET_PROC) {
+                                        netmon_toggle_drawer();
+                                    }
+                                    break;
+                                } else if (ch == ' ') {
+                                    if (g_current_section == SEC_NET_PROC) {
+                                        netmon_toggle_drawer();
+                                    }
                                     break;
                                 } else if (ch == '?' || ch == 'h' || ch == 'H') {
                                     g_show_hint = !g_show_hint;
@@ -1485,6 +1715,8 @@ int main(int argc, char **argv) {
                                                 if (g_current_section == SEC_PROC) {
                                                     if (g_proc_selected > 0) g_proc_selected--;
                                                     if (g_proc_selected < g_proc_scroll) g_proc_scroll = g_proc_selected;
+                                                } else if (g_current_section == SEC_NET_PROC) {
+                                                    netmon_select_prev();
                                                 } else {
                                                     g_current_section = (g_current_section + SEC_COUNT - 1) % SEC_COUNT;
                                                 }
@@ -1493,40 +1725,63 @@ int main(int argc, char **argv) {
                                                 if (g_current_section == SEC_PROC) {
                                                     if (g_proc_selected < g_filtered_count - 1) g_proc_selected++;
                                                     if (g_proc_selected >= g_proc_scroll + 10) g_proc_scroll++;
+                                                } else if (g_current_section == SEC_NET_PROC) {
+                                                    netmon_select_next();
                                                 } else {
                                                     g_current_section = (g_current_section + 1) % SEC_COUNT;
+                                                }
+                                                break;
+                                            } else if (seq[0] == '[' && seq[1] == 'C') { // Right arrow -> Jump to Right Pane
+                                                if (g_current_section < SEC_NET_CHART) {
+                                                    g_current_section = SEC_NET_PROC;
+                                                }
+                                                break;
+                                            } else if (seq[0] == '[' && seq[1] == 'D') { // Left arrow -> Jump to Left Pane
+                                                if (g_current_section >= SEC_NET_CHART) {
+                                                    g_current_section = SEC_PROC;
                                                 }
                                                 break;
                                             } else if (seq[0] == '[' && seq[1] == '<') { // SGR Mouse click
                                                 int btn = 0, px = 0, py = 0;
                                                 char mode = 0;
                                                 if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M' && btn == 0) {
-                                                    int proc_hdr_row = g_sec_start[SEC_PROC] - g_view_scroll + 2;
-                                                    if (py == proc_hdr_row) {
-                                                        g_current_section = SEC_PROC;
-                                                        if (px >= 2 && px <= 10) { // PID
-                                                            if (g_proc_sort_col == 2) g_proc_sort_asc = !g_proc_sort_asc;
-                                                            else { g_proc_sort_col = 2; g_proc_sort_asc = 0; }
-                                                        } else if (px >= 11 && px <= 37) { // NAME
-                                                            if (g_proc_sort_col == 3) g_proc_sort_asc = !g_proc_sort_asc;
-                                                            else { g_proc_sort_col = 3; g_proc_sort_asc = 0; }
-                                                        } else if (px >= 38 && px <= 46) { // CPU%
-                                                            if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
-                                                            else { g_proc_sort_col = 0; g_proc_sort_asc = 0; }
-                                                        } else if (px >= 47) { // MEM% / MEMORY
-                                                            if (g_proc_sort_col == 1) g_proc_sort_asc = !g_proc_sort_asc;
-                                                            else { g_proc_sort_col = 1; g_proc_sort_asc = 0; }
+                                                    int cur_left_w = (cols >= 180) ? 82 : 80;
+                                                    if (cols >= 120 && px > cur_left_w + 1) {
+                                                        // Click on Right pane
+                                                        if (py <= g_sec_end[SEC_NET_CHART] - g_view_scroll + 1) {
+                                                            g_current_section = SEC_NET_CHART;
+                                                        } else {
+                                                            g_current_section = SEC_NET_PROC;
                                                         }
-                                                    } else if (py >= g_sec_start[SEC_VOLUMES] - g_view_scroll + 1 && py <= g_sec_end[SEC_VOLUMES] - g_view_scroll + 1) {
-                                                        g_current_section = SEC_VOLUMES;
-                                                    } else if (py >= g_sec_start[SEC_MEMORY] - g_view_scroll + 1 && py <= g_sec_end[SEC_MEMORY] - g_view_scroll + 1) {
-                                                        g_current_section = SEC_MEMORY;
-                                                    } else if (py >= g_sec_start[SEC_CPU_CORES] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_CORES] - g_view_scroll + 1) {
-                                                        g_current_section = SEC_CPU_CORES;
-                                                    } else if (py >= g_sec_start[SEC_CPU_GRAPH] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_GRAPH] - g_view_scroll + 1) {
-                                                        g_current_section = SEC_CPU_GRAPH;
-                                                    } else if (py >= g_sec_start[SEC_PROC] - g_view_scroll + 1) {
-                                                        g_current_section = SEC_PROC;
+                                                    } else {
+                                                        // Click on Left pane
+                                                        int proc_hdr_row = g_sec_start[SEC_PROC] - g_view_scroll + 2;
+                                                        if (py == proc_hdr_row) {
+                                                            g_current_section = SEC_PROC;
+                                                            if (px >= 2 && px <= 10) { // PID
+                                                                if (g_proc_sort_col == 2) g_proc_sort_asc = !g_proc_sort_asc;
+                                                                else { g_proc_sort_col = 2; g_proc_sort_asc = 0; }
+                                                            } else if (px >= 11 && px <= 37) { // NAME
+                                                                if (g_proc_sort_col == 3) g_proc_sort_asc = !g_proc_sort_asc;
+                                                                else { g_proc_sort_col = 3; g_proc_sort_asc = 0; }
+                                                            } else if (px >= 38 && px <= 46) { // CPU%
+                                                                if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
+                                                                else { g_proc_sort_col = 0; g_proc_sort_asc = 0; }
+                                                            } else if (px >= 47) { // MEM% / MEMORY
+                                                                if (g_proc_sort_col == 1) g_proc_sort_asc = !g_proc_sort_asc;
+                                                                else { g_proc_sort_col = 1; g_proc_sort_asc = 0; }
+                                                            }
+                                                        } else if (py >= g_sec_start[SEC_VOLUMES] - g_view_scroll + 1 && py <= g_sec_end[SEC_VOLUMES] - g_view_scroll + 1) {
+                                                            g_current_section = SEC_VOLUMES;
+                                                        } else if (py >= g_sec_start[SEC_MEMORY] - g_view_scroll + 1 && py <= g_sec_end[SEC_MEMORY] - g_view_scroll + 1) {
+                                                            g_current_section = SEC_MEMORY;
+                                                        } else if (py >= g_sec_start[SEC_CPU_CORES] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_CORES] - g_view_scroll + 1) {
+                                                            g_current_section = SEC_CPU_CORES;
+                                                        } else if (py >= g_sec_start[SEC_CPU_GRAPH] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_GRAPH] - g_view_scroll + 1) {
+                                                            g_current_section = SEC_CPU_GRAPH;
+                                                        } else if (py >= g_sec_start[SEC_PROC] - g_view_scroll + 1) {
+                                                            g_current_section = SEC_PROC;
+                                                        }
                                                     }
                                                     break;
                                                 }
@@ -1538,8 +1793,6 @@ int main(int argc, char **argv) {
                                             break;
                                         }
                                     }
-                                } else if (ch == ' ' || ch == '\n' || ch == '\r') {
-                                    break; // Refresh
                                 }
                             }
                         }
@@ -1555,6 +1808,12 @@ int main(int argc, char **argv) {
                 fputs("\033[2J", stdout);
             }
         }
+
+        if (g_net_running) {
+            g_net_running = false;
+            pthread_join(g_net_thread, NULL);
+        }
+        netmon_cleanup();
 
         restore_terminal();
         free_volumes(prevVols, prevVolCount);
