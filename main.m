@@ -188,16 +188,7 @@ static const char *color_for_cpu_pct(double pct) {
     if (pct <= 50.0) return "\033[38;5;135m";  // 35 to 50: Purple
     if (pct <= 67.0) return "\033[1;33m";      // 51 to 67: Yellow
     if (pct <= 84.0) return "\033[38;5;208m";  // 68 to 84: Orange
-    return "\033[1;31m";                       // 85 to 100: Red
-}
-
-static const char *bg_for_cpu_pct(double pct) {
-    if (pct < 16.0) return "\033[48;5;23m";
-    if (pct <= 34.0) return "\033[48;5;18m";
-    if (pct <= 50.0) return "\033[48;5;53m";
-    if (pct <= 67.0) return "\033[48;5;58m";
-    if (pct <= 84.0) return "\033[48;5;130m";
-    return "\033[48;5;52m";
+    return "\033[1;91m";                       // 85 to 100: Bright Red
 }
 
 static int pct_to_level(double pct) {
@@ -470,7 +461,7 @@ typedef struct {
     double gpu_power_w;
     uint64_t gpu_mem_used;
     uint64_t gpu_mem_total;
-    char gpu_stats[32];
+    char gpu_stats[64];
 } CpuGpuSnapshot;
 
 static processor_cpu_load_info_t g_prev_cpu_ticks = NULL;
@@ -601,7 +592,7 @@ static void build_sparkline(const double history[SPARK_SAMPLES], char out_spark[
     }
 }
 
-static void collect_cpu_gpu(CpuGpuSnapshot *cg) {
+static void collect_cpu_gpu(CpuGpuSnapshot *cg, uint64_t mem_used, uint64_t mem_total) {
     // Determine core layout
     int num_cores = 0;
     size_t len = sizeof(num_cores);
@@ -698,10 +689,15 @@ static void collect_cpu_gpu(CpuGpuSnapshot *cg) {
 
     // Read GPU stats
     read_gpu_statistics(&cg->gpu_pct, &cg->gpu_power_w, &cg->gpu_mem_used, &cg->gpu_mem_total);
-    uint64_t usedG = (cg->gpu_mem_used + 512*1024*1024) / (1024*1024*1024);
-    uint64_t totG = (cg->gpu_mem_total + 512*1024*1024) / (1024*1024*1024);
-    if (usedG == 0 && cg->gpu_mem_used > 0) usedG = 1;
-    snprintf(cg->gpu_stats, sizeof(cg->gpu_stats), "%.2fW %llu/%lluG", cg->gpu_power_w, usedG, totG);
+    uint64_t usedG = (mem_used + (uint64_t)512 * 1024 * 1024) / ((uint64_t)1024 * 1024 * 1024);
+    uint64_t totG = (mem_total + (uint64_t)512 * 1024 * 1024) / ((uint64_t)1024 * 1024 * 1024);
+    if (totG == 0 && cg->gpu_mem_total > 0) {
+        totG = (cg->gpu_mem_total + (uint64_t)512 * 1024 * 1024) / ((uint64_t)1024 * 1024 * 1024);
+    }
+    if (usedG > totG) usedG = totG;
+    double pwr = ceil(cg->gpu_power_w * 10.0) / 10.0;
+    snprintf(cg->gpu_stats, sizeof(cg->gpu_stats), "%4.1f\033[38;5;244mW\033[0m %2llu/%llu\033[38;5;244mGB\033[0m ",
+             pwr, usedG, totG);
 }
 
 // ---------------------------------------------------------------------------
@@ -728,13 +724,23 @@ static int proc_compare(const void *a, const void *b) {
     const ProcessEntry *pb = (const ProcessEntry *)b;
     int res = 0;
     if (g_proc_sort_col == 0) { // CPU%
-        if (pb->cpu_pct > pa->cpu_pct) res = 1;
-        else if (pb->cpu_pct < pa->cpu_pct) res = -1;
-        else res = (pb->mem_bytes > pa->mem_bytes) ? 1 : -1;
+        double diff = pb->cpu_pct - pa->cpu_pct;
+        if (fabs(diff) > 0.05) {
+            res = (diff > 0) ? 1 : -1;
+        } else {
+            double mdiff = pb->mem_pct - pa->mem_pct;
+            if (fabs(mdiff) > 0.05) res = (mdiff > 0) ? 1 : -1;
+            else res = (pb->pid > pa->pid) ? 1 : -1;
+        }
     } else if (g_proc_sort_col == 1) { // MEM%
-        if (pb->mem_bytes > pa->mem_bytes) res = 1;
-        else if (pb->mem_bytes < pa->mem_bytes) res = -1;
-        else res = (pb->cpu_pct > pa->cpu_pct) ? 1 : -1;
+        double diff = pb->mem_pct - pa->mem_pct;
+        if (fabs(diff) > 0.05) {
+            res = (diff > 0) ? 1 : -1;
+        } else {
+            double cdiff = pb->cpu_pct - pa->cpu_pct;
+            if (fabs(cdiff) > 0.05) res = (cdiff > 0) ? 1 : -1;
+            else res = (pb->pid > pa->pid) ? 1 : -1;
+        }
     } else if (g_proc_sort_col == 2) { // PID
         res = (pa->pid > pb->pid) ? 1 : (pa->pid < pb->pid ? -1 : 0);
     } else if (g_proc_sort_col == 3) { // NAME
@@ -790,6 +796,14 @@ static void collect_processes(uint64_t total_ram) {
                         break;
                     }
                 }
+            } else if (g_prev_procs) {
+                // If interval was too short (instant re-render from keypress), preserve previous CPU%
+                for (int j = 0; j < g_prev_proc_count; j++) {
+                    if (g_prev_procs[j].pid == p) {
+                        curr[valid].cpu_pct = g_prev_procs[j].cpu_pct;
+                        break;
+                    }
+                }
             }
             valid++;
         }
@@ -815,11 +829,15 @@ static void collect_processes(uint64_t total_ram) {
     // Sort
     qsort(g_filtered_procs, g_filtered_count, sizeof(ProcessEntry), proc_compare);
 
-    // Save prev procs
-    free(g_prev_procs);
-    g_prev_procs = curr;
-    g_prev_proc_count = valid;
-    g_prev_proc_ts = now_ts;
+    // Save prev procs only on valid measurement intervals
+    if (elapsed_sec > 0.05 || !g_prev_procs) {
+        free(g_prev_procs);
+        g_prev_procs = curr;
+        g_prev_proc_count = valid;
+        g_prev_proc_ts = now_ts;
+    } else {
+        free(curr);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -870,14 +888,13 @@ static void append_cpu_bar(char *buf, size_t maxlen, double pct, int width) {
     if (filled < 0) filled = 0;
 
     const char *fg = color_for_cpu_pct(pct);
-    const char *bg = bg_for_cpu_pct(pct);
 
     int off = (int)strlen(buf);
     off += snprintf(buf + off, maxlen - off, "%s", fg);
     for (int i = 0; i < filled && off < (int)maxlen - 4; i++) {
         off += snprintf(buf + off, maxlen - off, "█");
     }
-    off += snprintf(buf + off, maxlen - off, "\033[0m%s\033[38;5;240m", bg);
+    off += snprintf(buf + off, maxlen - off, "\033[0m\033[38;5;240m");
     for (int i = filled; i < width && off < (int)maxlen - 4; i++) {
         off += snprintf(buf + off, maxlen - off, "░");
     }
@@ -914,11 +931,11 @@ static void draw_section_header(SectionIndex idx, int width) {
     if (active) {
         int remaining = width - len - 16;
         if (remaining < 2) remaining = 2;
-        buf_line("\x1b[48;5;24m\x1b[1m\x1b[38;5;220m  ▶ %s %-*s[ACTIVE] ◀\x1b[0m", title, remaining, "");
+        buf_line("\x1b[47;30;1m  ▶ %s %-*s[ACTIVE] ◀\x1b[0m", title, remaining, "");
     } else {
         int remaining = width - len - 4;
         if (remaining < 2) remaining = 2;
-        buf_line("\x1b[48;5;236m\x1b[1m\x1b[38;5;250m    %s %-*s\x1b[0m", title, remaining, "");
+        buf_line("\x1b[48;5;236;1;37m    %s %-*s\x1b[0m", title, remaining, "");
     }
 }
 
@@ -1064,8 +1081,8 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         snprintf(coreName, sizeof(coreName), "C%d", cg->cores[i].core_index);
 
         char line[LINE_BUFFER_LEN];
-        // Note: sparkline has 8 visual columns. Follow with 6 spaces to align STATS to 16 columns!
-        snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %s%s      \033[0m  ",
+        // Note: sparkline has 8 visual columns. Follow with 6 spaces padding + 2 separator spaces = 8 spaces!
+        snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %s%s\033[0m        ",
                  coreName, cg->cores[i].type_name,
                  color_for_temp(cg->cores[i].temp_f), cg->cores[i].temp_f,
                  color_for_cpu_pct(cg->cores[i].cpu_pct), cg->cores[i].sparkline);
@@ -1079,7 +1096,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     // GPU row at bottom
     {
         char line[LINE_BUFFER_LEN];
-        snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %-14s  ",
+        snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %s  ",
                  "GPU", "---", color_for_temp(cg->gpu_temp_f), cg->gpu_temp_f, cg->gpu_stats);
         append_cpu_bar(line, sizeof(line), cg->gpu_pct, barWidth);
         int loff = (int)strlen(line);
@@ -1142,16 +1159,24 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     g_sec_start[SEC_PROC] = g_total_render_lines;
     draw_section_header(SEC_PROC, cols);
 
-    const char *sortIndicator = g_proc_sort_asc ? "▲" : "▼";
-    char cpuHdr[16], memHdr[16], pidHdr[16], nameHdr[16];
-    snprintf(pidHdr, sizeof(pidHdr), "PID%s", g_proc_sort_col == 2 ? sortIndicator : "");
-    snprintf(nameHdr, sizeof(nameHdr), "NAME%s", g_proc_sort_col == 3 ? sortIndicator : "");
-    snprintf(cpuHdr, sizeof(cpuHdr), "CPU%%%s", g_proc_sort_col == 0 ? sortIndicator : "");
-    snprintf(memHdr, sizeof(memHdr), "MEM%%%s", g_proc_sort_col == 1 ? sortIndicator : "");
+    const char *ind = g_proc_sort_asc ? "▲" : "▼";
+    char pidHdr[32], nameHdr[32], cpuHdr[32], memHdr[32];
 
-    buf_line("  %s%-8s %-26s %8s %8s   %10s\033[0m",
+    if (g_proc_sort_col == 2) snprintf(pidHdr, sizeof(pidHdr), "PID%s    ", ind);
+    else                      snprintf(pidHdr, sizeof(pidHdr), "PID     ");
+
+    if (g_proc_sort_col == 3) snprintf(nameHdr, sizeof(nameHdr), "NAME%s                     ", ind);
+    else                      snprintf(nameHdr, sizeof(nameHdr), "NAME                      ");
+
+    if (g_proc_sort_col == 0) snprintf(cpuHdr, sizeof(cpuHdr), "   CPU%%%s", ind);
+    else                      snprintf(cpuHdr, sizeof(cpuHdr), "    CPU%%");
+
+    if (g_proc_sort_col == 1) snprintf(memHdr, sizeof(memHdr), "   MEM%%%s", ind);
+    else                      snprintf(memHdr, sizeof(memHdr), "    MEM%%");
+
+    buf_line("  %s%s %s %s %s       MEMORY\033[0m",
              g_current_section == SEC_PROC ? "\033[1;36m" : "\033[1;37m",
-             pidHdr, nameHdr, cpuHdr, memHdr, "MEMORY");
+             pidHdr, nameHdr, cpuHdr, memHdr);
     buf_line("  %s%s\033[0m",
              g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m", sepStr);
 
@@ -1223,11 +1248,11 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         printf("\033[%d;1H", rows);
         printf("\x1b[48;5;235m\x1b[1m");
         if (g_search_mode) {
-            printf("\x1b[38;5;220m  🔍 Search PROC: %s█   \x1b[38;5;245m(Esc: cancel, Enter: apply)", g_search_query);
+            printf("\x1b[1;37m  🔍 Search PROC: %s█   \x1b[38;5;245m(Esc: cancel, Enter: apply)", g_search_query);
         } else if (g_show_hint) {
-            printf("\x1b[38;5;220m  [?] Help: \x1b[38;5;255mAVAILABLE = FREE + CACHED  |  CACHED = Reclaimable RAM  |  FREE = Unallocated  \x1b[38;5;245m('?' to close)");
+            printf("\x1b[1;37m  [?] Help: \x1b[38;5;255mAVAILABLE = FREE + CACHED  |  CACHED = Reclaimable RAM  |  FREE = Unallocated  \x1b[38;5;245m('?' to close)");
         } else {
-            printf("\x1b[38;5;220m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [↑/↓] Nav/Scroll | [/] Search | [s] Sort | [?] Help | [q] Quit");
+            printf("\x1b[1;37m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [↑/↓] Nav/Scroll | [/] Search | [s] Sort | [?] Help | [q] Quit");
         }
         fputs("\x1b[K\x1b[0m", stdout);
         fflush(stdout);
@@ -1323,7 +1348,7 @@ int main(int argc, char **argv) {
 
         // Initial warm-up sample for CPU and processes so the first render has valid deltas
         collect_memory(&currMem);
-        collect_cpu_gpu(&cg);
+        collect_cpu_gpu(&cg, currMem.used, currMem.total);
         collect_processes(currMem.total);
         usleep(150000); // 150ms
 
@@ -1345,7 +1370,7 @@ int main(int argc, char **argv) {
             }
 
             // Collect CPU & GPU data
-            collect_cpu_gpu(&cg);
+            collect_cpu_gpu(&cg, currMem.used, currMem.total);
 
             // Collect processes
             collect_processes(currMem.total);
@@ -1415,8 +1440,30 @@ int main(int argc, char **argv) {
                                     g_current_section = SEC_PROC;
                                     g_search_mode = true;
                                     break;
-                                } else if (ch == 's' || ch == 'S') { // Sort
-                                    g_proc_sort_col = (g_proc_sort_col + 1) % 4;
+                                } else if (ch == 's' || ch == 'S') { // Sort: toggle between CPU% and MEM%
+                                    if (g_proc_sort_col == 0) g_proc_sort_col = 1;
+                                    else if (g_proc_sort_col == 1) g_proc_sort_col = 0;
+                                    else g_proc_sort_col = 0;
+                                    break;
+                                } else if (ch == 'c' || ch == 'C') { // Sort by CPU%
+                                    if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
+                                    else { g_proc_sort_col = 0; g_proc_sort_asc = 0; }
+                                    g_current_section = SEC_PROC;
+                                    break;
+                                } else if (ch == 'm' || ch == 'M') { // Sort by MEM%
+                                    if (g_proc_sort_col == 1) g_proc_sort_asc = !g_proc_sort_asc;
+                                    else { g_proc_sort_col = 1; g_proc_sort_asc = 0; }
+                                    g_current_section = SEC_PROC;
+                                    break;
+                                } else if (ch == 'p' || ch == 'P') { // Sort by PID
+                                    if (g_proc_sort_col == 2) g_proc_sort_asc = !g_proc_sort_asc;
+                                    else { g_proc_sort_col = 2; g_proc_sort_asc = 0; }
+                                    g_current_section = SEC_PROC;
+                                    break;
+                                } else if (ch == 'n' || ch == 'N') { // Sort by NAME
+                                    if (g_proc_sort_col == 3) g_proc_sort_asc = !g_proc_sort_asc;
+                                    else { g_proc_sort_col = 3; g_proc_sort_asc = 0; }
+                                    g_current_section = SEC_PROC;
                                     break;
                                 } else if (ch == 'r' || ch == 'R') { // Reverse sort
                                     g_proc_sort_asc = !g_proc_sort_asc;
@@ -1454,8 +1501,31 @@ int main(int argc, char **argv) {
                                                 int btn = 0, px = 0, py = 0;
                                                 char mode = 0;
                                                 if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M' && btn == 0) {
-                                                    // Mouse click handling: could click column headers or sections
-                                                    if (py > 25) {
+                                                    int proc_hdr_row = g_sec_start[SEC_PROC] - g_view_scroll + 2;
+                                                    if (py == proc_hdr_row) {
+                                                        g_current_section = SEC_PROC;
+                                                        if (px >= 2 && px <= 10) { // PID
+                                                            if (g_proc_sort_col == 2) g_proc_sort_asc = !g_proc_sort_asc;
+                                                            else { g_proc_sort_col = 2; g_proc_sort_asc = 0; }
+                                                        } else if (px >= 11 && px <= 37) { // NAME
+                                                            if (g_proc_sort_col == 3) g_proc_sort_asc = !g_proc_sort_asc;
+                                                            else { g_proc_sort_col = 3; g_proc_sort_asc = 0; }
+                                                        } else if (px >= 38 && px <= 46) { // CPU%
+                                                            if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
+                                                            else { g_proc_sort_col = 0; g_proc_sort_asc = 0; }
+                                                        } else if (px >= 47) { // MEM% / MEMORY
+                                                            if (g_proc_sort_col == 1) g_proc_sort_asc = !g_proc_sort_asc;
+                                                            else { g_proc_sort_col = 1; g_proc_sort_asc = 0; }
+                                                        }
+                                                    } else if (py >= g_sec_start[SEC_VOLUMES] - g_view_scroll + 1 && py <= g_sec_end[SEC_VOLUMES] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_VOLUMES;
+                                                    } else if (py >= g_sec_start[SEC_MEMORY] - g_view_scroll + 1 && py <= g_sec_end[SEC_MEMORY] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_MEMORY;
+                                                    } else if (py >= g_sec_start[SEC_CPU_CORES] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_CORES] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_CPU_CORES;
+                                                    } else if (py >= g_sec_start[SEC_CPU_GRAPH] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_GRAPH] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_CPU_GRAPH;
+                                                    } else if (py >= g_sec_start[SEC_PROC] - g_view_scroll + 1) {
                                                         g_current_section = SEC_PROC;
                                                     }
                                                     break;
