@@ -95,6 +95,7 @@ static int g_proc_sort_col = 0; // 0: CPU%, 1: MEM%, 2: PID, 3: NAME
 static int g_proc_sort_asc = 0; // 0: desc, 1: asc
 static int g_proc_scroll = 0;
 static int g_proc_selected = 0;
+static int g_view_scroll = 0;
 
 static struct termios g_orig_termios;
 static bool g_termios_saved = false;
@@ -129,8 +130,8 @@ static void setup_terminal(void) {
         tcsetattr(STDIN_FILENO, TCSANOW, &raw);
 
         if (!g_once) {
-            // Alternate screen, enable SGR mouse tracking, hide cursor
-            fputs("\033[?1049h\033[?1000h\033[?1006h\033[?25l", stdout);
+            // Alternate screen, clear screen, enable SGR mouse tracking, hide cursor
+            fputs("\033[?1049h\033[2J\033[?1000h\033[?1006h\033[?25l", stdout);
             fflush(stdout);
         }
     }
@@ -145,8 +146,6 @@ static void handle_winch(int sig) {
     (void)sig;
     g_need_render = 1;
 }
-
-static void ansi(const char *s) { fputs(s, stdout); }
 
 static void get_terminal_size(int *out_cols, int *out_rows) {
     struct winsize ws;
@@ -209,46 +208,7 @@ static int pct_to_level(double pct) {
     return 4;
 }
 
-// Draw a progress bar with CPU percentage color thresholds and dimmed background on unfilled blocks
-static void draw_cpu_bar(double pct, int width) {
-    int filled = (int)((pct / 100.0) * width + 0.5);
-    if (filled > width) filled = width;
-    if (filled < 0) filled = 0;
 
-    const char *fg = color_for_cpu_pct(pct);
-    const char *bg = bg_for_cpu_pct(pct);
-
-    ansi(fg);
-    for (int i = 0; i < filled; i++) fputs("█", stdout);
-    ansi("\033[0m");
-
-    ansi(bg);
-    ansi("\033[38;5;240m");
-    for (int i = filled; i < width; i++) fputs("░", stdout);
-    ansi("\033[0m");
-}
-
-// Draw standard disk/memory bar with trend flashing
-static void draw_bar(double pct, int width, int trend) {
-    int filled = (int)((pct / 100.0) * width + 0.5);
-    if (filled > width) filled = width;
-    if (filled < 0) filled = 0;
-
-    if (trend == +1) {
-        ansi("\033[5;1;92m"); // flashing bright green for growing
-    } else if (trend == -1) {
-        ansi("\033[5;1;91m"); // flashing bright red for shrinking
-    } else {
-        ansi("\033[1;36m");   // neutral cyan
-    }
-
-    for (int i = 0; i < filled; i++) fputs("█", stdout);
-    ansi("\033[0m");
-
-    ansi("\033[38;5;240m");
-    for (int i = filled; i < width; i++) fputs("░", stdout);
-    ansi("\033[0m");
-}
 
 // ---------------------------------------------------------------------------
 // Volumes Data Model
@@ -865,18 +825,85 @@ static void collect_processes(uint64_t total_ram) {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
+#define MAX_BUFFER_LINES 160
+#define LINE_BUFFER_LEN 1024
+
+static char g_render_lines[MAX_BUFFER_LINES][LINE_BUFFER_LEN];
+static int g_total_render_lines = 0;
+static int g_sec_start[SEC_COUNT];
+static int g_sec_end[SEC_COUNT];
+
+static void buf_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void buf_line(const char *fmt, ...) {
+    if (g_total_render_lines >= MAX_BUFFER_LINES) return;
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(g_render_lines[g_total_render_lines], LINE_BUFFER_LEN, fmt, args);
+    va_end(args);
+    g_total_render_lines++;
+}
+
 static const int kLeftMask[5]  = { 0, 0x40, 0x44, 0x46, 0x47 };
 static const int kRightMask[5] = { 0, 0x80, 0xA0, 0xB0, 0xB8 };
 
-static void put_braille(int left_height, int right_height) {
+static void append_braille(char *buf, size_t maxlen, int left_height, int right_height) {
     int code = 0x2800 | kLeftMask[left_height] | kRightMask[right_height];
+    int off = (int)strlen(buf);
     if (code == 0x2800) {
-        putchar(' ');
+        if (off < (int)maxlen - 1) {
+            buf[off] = ' ';
+            buf[off + 1] = '\0';
+        }
     } else {
-        putchar(0xE0 | ((code >> 12) & 0x0F));
-        putchar(0x80 | ((code >> 6) & 0x3F));
-        putchar(0x80 | (code & 0x3F));
+        if (off < (int)maxlen - 4) {
+            buf[off] = (char)(0xE0 | ((code >> 12) & 0x0F));
+            buf[off + 1] = (char)(0x80 | ((code >> 6) & 0x3F));
+            buf[off + 2] = (char)(0x80 | (code & 0x3F));
+            buf[off + 3] = '\0';
+        }
     }
+}
+
+static void append_cpu_bar(char *buf, size_t maxlen, double pct, int width) {
+    int filled = (int)((pct / 100.0) * width + 0.5);
+    if (filled > width) filled = width;
+    if (filled < 0) filled = 0;
+
+    const char *fg = color_for_cpu_pct(pct);
+    const char *bg = bg_for_cpu_pct(pct);
+
+    int off = (int)strlen(buf);
+    off += snprintf(buf + off, maxlen - off, "%s", fg);
+    for (int i = 0; i < filled && off < (int)maxlen - 4; i++) {
+        off += snprintf(buf + off, maxlen - off, "█");
+    }
+    off += snprintf(buf + off, maxlen - off, "\033[0m%s\033[38;5;240m", bg);
+    for (int i = filled; i < width && off < (int)maxlen - 4; i++) {
+        off += snprintf(buf + off, maxlen - off, "░");
+    }
+    snprintf(buf + off, maxlen - off, "\033[0m");
+}
+
+static void append_bar(char *buf, size_t maxlen, double pct, int width, int trend) {
+    int filled = (int)((pct / 100.0) * width + 0.5);
+    if (filled > width) filled = width;
+    if (filled < 0) filled = 0;
+
+    const char *color;
+    if (trend == +1) color = "\033[5;1;92m";
+    else if (trend == -1) color = "\033[5;1;91m";
+    else color = "\033[1;36m";
+
+    int off = (int)strlen(buf);
+    off += snprintf(buf + off, maxlen - off, "%s", color);
+    for (int i = 0; i < filled && off < (int)maxlen - 4; i++) {
+        off += snprintf(buf + off, maxlen - off, "█");
+    }
+    off += snprintf(buf + off, maxlen - off, "\033[0m\033[38;5;240m");
+    for (int i = filled; i < width && off < (int)maxlen - 4; i++) {
+        off += snprintf(buf + off, maxlen - off, "░");
+    }
+    snprintf(buf + off, maxlen - off, "\033[0m");
 }
 
 static void draw_section_header(SectionIndex idx, int width) {
@@ -885,36 +912,38 @@ static void draw_section_header(SectionIndex idx, int width) {
     int len = (int)strlen(title) + 2;
 
     if (active) {
-        // High-contrast vibrant active header
-        printf("\x1b[48;5;24m\x1b[1m\x1b[38;5;220m  ▶ %s ", title);
         int remaining = width - len - 16;
         if (remaining < 2) remaining = 2;
-        for (int i = 0; i < remaining; i++) putchar(' ');
-        printf("[ACTIVE] ◀\x1b[0m\n");
+        buf_line("\x1b[48;5;24m\x1b[1m\x1b[38;5;220m  ▶ %s %-*s[ACTIVE] ◀\x1b[0m", title, remaining, "");
     } else {
-        printf("\x1b[48;5;236m\x1b[1m\x1b[38;5;250m    %s ", title);
         int remaining = width - len - 4;
         if (remaining < 2) remaining = 2;
-        for (int i = 0; i < remaining; i++) putchar(' ');
-        printf("\x1b[0m\n");
+        buf_line("\x1b[48;5;236m\x1b[1m\x1b[38;5;250m    %s %-*s\x1b[0m", title, remaining, "");
     }
 }
 
 static void draw_hint_box(int sepWidth) {
-    printf("  \033[1;36m┌── Memory Breakdown Guide ('?' to hide) ");
-    for (int i = 41; i < sepWidth; i++) fputs("─", stdout);
-    fputs("┐\033[0m\n", stdout);
+    char border[256] = {0};
+    int off = snprintf(border, sizeof(border), "  \033[1;36m┌── Memory Breakdown Guide ('?' to hide) ");
+    for (int i = 41; i < sepWidth && off < (int)sizeof(border) - 16; i++) {
+        off += snprintf(border + off, sizeof(border) - off, "─");
+    }
+    snprintf(border + off, sizeof(border) - off, "┐\033[0m");
+    buf_line("%s", border);
 
-    printf("  \033[1;36m│\033[0m \033[1;37m• AVAILABLE:\033[0m \033[38;5;250mMemory ready for apps without disk paging.                   \033[1;36m│\033[0m\n");
-    printf("  \033[1;36m│\033[0m   \033[38;5;245mFormula: AVAILABLE = FREE + CACHED                                       \033[1;36m│\033[0m\n");
-    printf("  \033[1;36m│\033[0m \033[1;37m• CACHED:   \033[0m \033[38;5;250mFiles and purgeable data kept in RAM for speed.              \033[1;36m│\033[0m\n");
-    printf("  \033[1;36m│\033[0m   \033[38;5;245mmacOS frees this instantaneously when apps need memory.                  \033[1;36m│\033[0m\n");
-    printf("  \033[1;36m│\033[0m \033[1;37m• FREE:     \033[0m \033[38;5;250mCompletely unallocated RAM with no data stored.              \033[1;36m│\033[0m\n");
-    printf("  \033[1;36m│\033[0m   \033[38;5;245mmacOS keeps this low (unused RAM is wasted RAM).                         \033[1;36m│\033[0m\n");
+    buf_line("  \033[1;36m│\033[0m \033[1;37m• AVAILABLE:\033[0m \033[38;5;250mMemory ready for apps without disk paging.                   \033[1;36m│\033[0m");
+    buf_line("  \033[1;36m│\033[0m   \033[38;5;245mFormula: AVAILABLE = FREE + CACHED                                       \033[1;36m│\033[0m");
+    buf_line("  \033[1;36m│\033[0m \033[1;37m• CACHED:   \033[0m \033[38;5;250mFiles and purgeable data kept in RAM for speed.              \033[1;36m│\033[0m");
+    buf_line("  \033[1;36m│\033[0m   \033[38;5;245mmacOS frees this instantaneously when apps need memory.                  \033[1;36m│\033[0m");
+    buf_line("  \033[1;36m│\033[0m \033[1;37m• FREE:     \033[0m \033[38;5;250mCompletely unallocated RAM with no data stored.              \033[1;36m│\033[0m");
+    buf_line("  \033[1;36m│\033[0m   \033[38;5;245mmacOS keeps this low (unused RAM is wasted RAM).                         \033[1;36m│\033[0m");
 
-    printf("  \033[1;36m└");
-    for (int i = 1; i < sepWidth; i++) fputs("─", stdout);
-    fputs("┘\033[0m\n", stdout);
+    off = snprintf(border, sizeof(border), "  \033[1;36m└");
+    for (int i = 1; i < sepWidth && off < (int)sizeof(border) - 16; i++) {
+        off += snprintf(border + off, sizeof(border) - off, "─");
+    }
+    snprintf(border + off, sizeof(border) - off, "┘\033[0m");
+    buf_line("%s", border);
 }
 
 static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVols, NSUInteger prevVolCount,
@@ -925,148 +954,156 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     int sepWidth = cols > 82 ? cols - 4 : 76;
     int barWidth = sepWidth > 80 ? 28 : 22;
 
-    // Reset cursor to top-left
-    ansi("\033[H");
+    char sepStr[256];
+    int soff = 0;
+    for (int i = 0; i < sepWidth && soff < (int)sizeof(sepStr) - 4; i++) {
+        soff += snprintf(sepStr + soff, sizeof(sepStr) - soff, "─");
+    }
+
+    g_total_render_lines = 0;
 
     // -----------------------------------------------------------------------
     // Section 0: 💽 Volumes :: Disk Monitor
     // -----------------------------------------------------------------------
+    g_sec_start[SEC_VOLUMES] = g_total_render_lines;
     draw_section_header(SEC_VOLUMES, cols);
-    putchar('\n');
 
-    ansi(g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[1;37m");
-    printf("  %-18s %9s %9s %11s  %s\n", "VOLUME", "USED", "FREE", "TOTAL", "USAGE");
-    ansi("\033[0m");
-    printf("  ");
-    ansi(g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[0;37m");
-    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    ansi("\033[0m\n");
+    buf_line("  %s%-18s %9s %9s %11s  %s\033[0m",
+             g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[1;37m",
+             "VOLUME", "USED", "FREE", "TOTAL", "USAGE");
+    buf_line("  %s%s\033[0m",
+             g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[0;37m", sepStr);
 
     if (volCount == 0) {
-        printf("  \033[1;33mNo volumes found under /Volumes\033[0m\n");
+        buf_line("  \033[1;33mNo volumes found under /Volumes\033[0m");
     } else {
         for (NSUInteger i = 0; i < volCount; i++) {
             VolumeInfo v = vols[i];
             NSString *shortName = v.name;
             if ([shortName length] > 18) shortName = [shortName substringToIndex:18];
 
-            ansi("\033[1;37m");
-            printf("  %-18s", [shortName UTF8String]);
-            ansi("\033[0;37m");
-            printf("%9s %9s %11s",
-                   [[humanBytes(v.used) stringByAppendingString:@""] UTF8String],
-                   [[humanBytes(v.freeSpace) stringByAppendingString:@""] UTF8String],
-                   [[humanBytes(v.total) stringByAppendingString:@""] UTF8String]);
-            ansi("\033[0m");
-
-            char pct[16];
-            snprintf(pct, sizeof(pct), "%5.1f%%", v.pctUsed);
-            printf("  ");
-            draw_bar(v.pctUsed, barWidth, v.trend);
-            printf(" %s\n", pct);
+            char line[LINE_BUFFER_LEN];
+            snprintf(line, sizeof(line), "  \033[1;37m%-18s\033[0m\033[0;37m%9s %9s %11s\033[0m  ",
+                     [shortName UTF8String],
+                     [[humanBytes(v.used) stringByAppendingString:@""] UTF8String],
+                     [[humanBytes(v.freeSpace) stringByAppendingString:@""] UTF8String],
+                     [[humanBytes(v.total) stringByAppendingString:@""] UTF8String]);
+            append_bar(line, sizeof(line), v.pctUsed, barWidth, v.trend);
+            int loff = (int)strlen(line);
+            snprintf(line + loff, sizeof(line) - loff, " %5.1f%%", v.pctUsed);
+            buf_line("%s", line);
         }
     }
-    printf("  ");
-    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    fputs("\n\n", stdout);
+    buf_line("  \033[0;37m%s\033[0m", sepStr);
+    g_sec_end[SEC_VOLUMES] = g_total_render_lines - 1;
+    buf_line("");
 
     // -----------------------------------------------------------------------
     // Section 1: 🧠 Memory :: RAM Monitor
     // -----------------------------------------------------------------------
+    g_sec_start[SEC_MEMORY] = g_total_render_lines;
     draw_section_header(SEC_MEMORY, cols);
-    putchar('\n');
 
     MemoryRow memRows[5];
     compute_memory_rows(mem, prevMem, memRows);
 
-    ansi(g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[1;37m");
-    printf("  %-18s %9s %9s %11s  %s\n", "MEMORY", "SIZE", "", "TOTAL", "USAGE");
-    ansi("\033[0m");
-    printf("  ");
-    ansi(g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[0;37m");
-    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    ansi("\033[0m\n");
+    buf_line("  %s%-18s %9s %9s %11s  %s\033[0m",
+             g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[1;37m",
+             "MEMORY", "SIZE", "", "TOTAL", "USAGE");
+    buf_line("  %s%s\033[0m",
+             g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[0;37m", sepStr);
 
     for (int i = 0; i < 5; i++) {
         MemoryRow r = memRows[i];
-        ansi("\033[1;37m");
-        printf("  %-18s", r.name);
-        ansi("\033[0;37m");
-        printf("%9s %9s %11s",
-               [[humanMemBytes(r.size) stringByAppendingString:@""] UTF8String],
-               "",
-               [[humanMemBytes(r.total) stringByAppendingString:@""] UTF8String]);
-        ansi("\033[0m");
-
-        char pct[16];
-        snprintf(pct, sizeof(pct), "%5.1f%%", r.pct);
-        printf("  ");
-        draw_bar(r.pct, barWidth, r.trend);
-        printf(" %s\n", pct);
+        char line[LINE_BUFFER_LEN];
+        snprintf(line, sizeof(line), "  \033[1;37m%-18s\033[0m\033[0;37m%9s %9s %11s\033[0m  ",
+                 r.name,
+                 [[humanMemBytes(r.size) stringByAppendingString:@""] UTF8String],
+                 "",
+                 [[humanMemBytes(r.total) stringByAppendingString:@""] UTF8String]);
+        append_bar(line, sizeof(line), r.pct, barWidth, r.trend);
+        int loff = (int)strlen(line);
+        snprintf(line + loff, sizeof(line) - loff, " %5.1f%%", r.pct);
+        buf_line("%s", line);
     }
-    printf("  ");
-    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    fputc('\n', stdout);
+    buf_line("  \033[0;37m%s\033[0m", sepStr);
 
     if (g_show_hint) {
         draw_hint_box(sepWidth);
     }
-    putchar('\n');
+    g_sec_end[SEC_MEMORY] = g_total_render_lines - 1;
+    buf_line("");
 
     // -----------------------------------------------------------------------
     // Section 2: 🟪 CPU :: Core Usage Monitor
     // -----------------------------------------------------------------------
+    g_sec_start[SEC_CPU_CORES] = g_total_render_lines;
     draw_section_header(SEC_CPU_CORES, cols);
-    putchar('\n');
 
-    ansi(g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[1;37m");
-    printf("  %-8s %-13s %7s   %-14s  %s\n", "CPU|GPU", "TYPE", "TEMP(°F)", "STATS", "USAGE");
-    ansi("\033[0m");
-    printf("  ");
-    ansi(g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[0;37m");
-    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    ansi("\033[0m\n");
+    buf_line("  %s%-8s %-13s %-8s   %-14s  %s\033[0m",
+             g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[1;37m",
+             "CPU|GPU", "TYPE", "TEMP(°F)", "STATS", "USAGE");
+    buf_line("  %s%s\033[0m",
+             g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[0;37m", sepStr);
 
     // 1. TOTAL row
-    printf("  \033[1;37m%-8s\033[0m %-13s %s%6.0f°\033[0m   %-14s  ",
-           "TOTAL", "---", color_for_temp(cg->total_temp_f), cg->total_temp_f, cg->total_stats);
-    draw_cpu_bar(cg->total_cpu_pct, barWidth);
-    printf(" %s%5.1f%%\033[0m\n", color_for_cpu_pct(cg->total_cpu_pct), cg->total_cpu_pct);
+    {
+        char line[LINE_BUFFER_LEN];
+        snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %-14s  ",
+                 "TOTAL", "---", color_for_temp(cg->total_temp_f), cg->total_temp_f, cg->total_stats);
+        append_cpu_bar(line, sizeof(line), cg->total_cpu_pct, barWidth);
+        int loff = (int)strlen(line);
+        snprintf(line + loff, sizeof(line) - loff, " %s%5.1f%%\033[0m",
+                 color_for_cpu_pct(cg->total_cpu_pct), cg->total_cpu_pct);
+        buf_line("%s", line);
+    }
 
-    // Cores
+    // Cores rows
     for (int i = 0; i < cg->num_cores; i++) {
         char coreName[16];
         snprintf(coreName, sizeof(coreName), "C%d", cg->cores[i].core_index);
 
-        printf("  \033[1;37m%-8s\033[0m %-13s %s%6.0f°\033[0m   %s%-14s\033[0m  ",
-               coreName, cg->cores[i].type_name,
-               color_for_temp(cg->cores[i].temp_f), cg->cores[i].temp_f,
-               color_for_cpu_pct(cg->cores[i].cpu_pct), cg->cores[i].sparkline);
-
-        draw_cpu_bar(cg->cores[i].cpu_pct, barWidth);
-        printf(" %s%5.1f%%\033[0m\n", color_for_cpu_pct(cg->cores[i].cpu_pct), cg->cores[i].cpu_pct);
+        char line[LINE_BUFFER_LEN];
+        // Note: sparkline has 8 visual columns. Follow with 6 spaces to align STATS to 16 columns!
+        snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %s%s      \033[0m  ",
+                 coreName, cg->cores[i].type_name,
+                 color_for_temp(cg->cores[i].temp_f), cg->cores[i].temp_f,
+                 color_for_cpu_pct(cg->cores[i].cpu_pct), cg->cores[i].sparkline);
+        append_cpu_bar(line, sizeof(line), cg->cores[i].cpu_pct, barWidth);
+        int loff = (int)strlen(line);
+        snprintf(line + loff, sizeof(line) - loff, " %s%5.1f%%\033[0m",
+                 color_for_cpu_pct(cg->cores[i].cpu_pct), cg->cores[i].cpu_pct);
+        buf_line("%s", line);
     }
 
     // GPU row at bottom
-    printf("  \033[1;37m%-8s\033[0m %-13s %s%6.0f°\033[0m   %-14s  ",
-           "GPU", "---", color_for_temp(cg->gpu_temp_f), cg->gpu_temp_f, cg->gpu_stats);
-    draw_cpu_bar(cg->gpu_pct, barWidth);
-    printf(" %s%5.1f%%\033[0m\n", color_for_cpu_pct(cg->gpu_pct), cg->gpu_pct);
+    {
+        char line[LINE_BUFFER_LEN];
+        snprintf(line, sizeof(line), "  \033[1;37m%-8s\033[0m %-13s %s%7.0f°\033[0m   %-14s  ",
+                 "GPU", "---", color_for_temp(cg->gpu_temp_f), cg->gpu_temp_f, cg->gpu_stats);
+        append_cpu_bar(line, sizeof(line), cg->gpu_pct, barWidth);
+        int loff = (int)strlen(line);
+        snprintf(line + loff, sizeof(line) - loff, " %s%5.1f%%\033[0m",
+                 color_for_cpu_pct(cg->gpu_pct), cg->gpu_pct);
+        buf_line("%s", line);
+    }
 
-    printf("  ");
-    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    fputs("\n\n", stdout);
+    buf_line("  \033[0;37m%s\033[0m", sepStr);
+    g_sec_end[SEC_CPU_CORES] = g_total_render_lines - 1;
+    buf_line("");
 
     // -----------------------------------------------------------------------
     // Section 3: 🟣 CPU :: Activity Graph
     // -----------------------------------------------------------------------
+    g_sec_start[SEC_CPU_GRAPH] = g_total_render_lines;
     draw_section_header(SEC_CPU_GRAPH, cols);
-    putchar('\n');
 
     const char *labels[4] = { " 100% ┤ ", "  75% ┤ ", "  50% ┤ ", "  25% ┤ " };
     for (int row = 3; row >= 0; row--) {
-        ansi(g_current_section == SEC_CPU_GRAPH ? "\033[1;36m" : "\033[1;37m");
-        printf(" %s\033[0m", labels[3 - row]);
+        char line[LINE_BUFFER_LEN];
+        snprintf(line, sizeof(line), " %s%s\033[0m",
+                 g_current_section == SEC_CPU_GRAPH ? "\033[1;36m" : "\033[1;37m",
+                 labels[3 - row]);
         double row_low = row * 25.0;
         for (int i = 0; i < ACTIVITY_SECONDS; i++) {
             double p = g_cpu_activity[i];
@@ -1077,22 +1114,33 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
                 if (h > 4) h = 4;
                 if (h < 1 && p > row_low) h = 1;
             }
-            ansi(color_for_cpu_pct(p));
-            put_braille(h, h);
+            int loff = (int)strlen(line);
+            snprintf(line + loff, sizeof(line) - loff, "%s", color_for_cpu_pct(p));
+            append_braille(line, sizeof(line), h, h);
         }
-        ansi("\033[0m\n");
+        int loff = (int)strlen(line);
+        snprintf(line + loff, sizeof(line) - loff, "\033[0m");
+        buf_line("%s", line);
     }
-    printf("    0%% ┴");
-    ansi(g_current_section == SEC_CPU_GRAPH ? "\033[1;36m" : "\033[0;37m");
-    for (int i = 0; i < ACTIVITY_SECONDS; i++) fputs("─", stdout);
-    ansi("\033[0m\n");
-    printf("        60s ago                                                   Now\n\n");
+    {
+        char axis[256];
+        int aoff = snprintf(axis, sizeof(axis), "    0%% ┴%s",
+                            g_current_section == SEC_CPU_GRAPH ? "\033[1;36m" : "\033[0;37m");
+        for (int i = 0; i < ACTIVITY_SECONDS && aoff < (int)sizeof(axis) - 4; i++) {
+            aoff += snprintf(axis + aoff, sizeof(axis) - aoff, "─");
+        }
+        snprintf(axis + aoff, sizeof(axis) - aoff, "\033[0m");
+        buf_line("%s", axis);
+    }
+    buf_line("        60s ago                                                   Now");
+    g_sec_end[SEC_CPU_GRAPH] = g_total_render_lines - 1;
+    buf_line("");
 
     // -----------------------------------------------------------------------
     // Section 4: 🔶 PROC :: Processes Monitor
     // -----------------------------------------------------------------------
+    g_sec_start[SEC_PROC] = g_total_render_lines;
     draw_section_header(SEC_PROC, cols);
-    putchar('\n');
 
     const char *sortIndicator = g_proc_sort_asc ? "▲" : "▼";
     char cpuHdr[16], memHdr[16], pidHdr[16], nameHdr[16];
@@ -1101,13 +1149,11 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     snprintf(cpuHdr, sizeof(cpuHdr), "CPU%%%s", g_proc_sort_col == 0 ? sortIndicator : "");
     snprintf(memHdr, sizeof(memHdr), "MEM%%%s", g_proc_sort_col == 1 ? sortIndicator : "");
 
-    ansi(g_current_section == SEC_PROC ? "\033[1;36m" : "\033[1;37m");
-    printf("  %-8s %-26s %8s %8s   %10s\n", pidHdr, nameHdr, cpuHdr, memHdr, "MEMORY");
-    ansi("\033[0m");
-    printf("  ");
-    ansi(g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m");
-    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    ansi("\033[0m\n");
+    buf_line("  %s%-8s %-26s %8s %8s   %10s\033[0m",
+             g_current_section == SEC_PROC ? "\033[1;36m" : "\033[1;37m",
+             pidHdr, nameHdr, cpuHdr, memHdr, "MEMORY");
+    buf_line("  %s%s\033[0m",
+             g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m", sepStr);
 
     int visible_proc_rows = 10;
     if (g_proc_scroll < 0) g_proc_scroll = 0;
@@ -1121,29 +1167,60 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
             ProcessEntry pe = g_filtered_procs[idx];
             bool is_selected = (g_current_section == SEC_PROC && idx == g_proc_selected);
 
-            if (is_selected) {
-                ansi("\033[48;5;238m\033[1m");
-            }
-            printf("  %-8d %-26.26s %7.1f%% %7.1f%%   %10s",
-                   pe.pid, pe.name, pe.cpu_pct, pe.mem_pct,
-                   [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String]);
-            if (is_selected) {
-                ansi("\033[0m");
-            }
-            putchar('\n');
+            char line[LINE_BUFFER_LEN];
+            snprintf(line, sizeof(line), "  %s%-8d %-26.26s %7.1f%% %7.1f%%   %10s%s",
+                     is_selected ? "\033[48;5;238m\033[1m" : "",
+                     pe.pid, pe.name, pe.cpu_pct, pe.mem_pct,
+                     [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String],
+                     is_selected ? "\033[0m" : "");
+            buf_line("%s", line);
         } else {
-            printf("  \033[38;5;240m--\033[0m\n");
+            buf_line("  \033[38;5;240m--\033[0m");
         }
     }
-    printf("  ");
-    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    fputc('\n', stdout);
+    buf_line("  \033[0;37m%s\033[0m", sepStr);
+    g_sec_end[SEC_PROC] = g_total_render_lines - 1;
 
     // -----------------------------------------------------------------------
-    // Locked Bottom Status / Tip Bar
+    // Viewport Output & Screen Buffer Writing (Zero Runaway Scrolling)
     // -----------------------------------------------------------------------
     if (!g_once) {
-        printf("\033[%d;1H", rows); // Move to bottom line
+        int visible_height = rows - 1; // Row 'rows' is reserved for locked bottom status bar
+        if (visible_height < 1) visible_height = 1;
+
+        if (g_total_render_lines <= visible_height) {
+            g_view_scroll = 0;
+        } else {
+            int sec_top = g_sec_start[g_current_section];
+            int sec_bot = g_sec_end[g_current_section];
+
+            // Ensure active section is in view
+            if (g_view_scroll > sec_top) {
+                g_view_scroll = sec_top;
+            }
+            if (g_view_scroll + visible_height <= sec_bot) {
+                g_view_scroll = sec_bot - visible_height + 1;
+            }
+            if (g_view_scroll < 0) g_view_scroll = 0;
+            if (g_view_scroll > g_total_render_lines - visible_height) {
+                g_view_scroll = g_total_render_lines - visible_height;
+            }
+        }
+
+        // Move cursor to home (row 1, col 1)
+        fputs("\033[H", stdout);
+
+        for (int r = 0; r < visible_height; r++) {
+            int line_idx = g_view_scroll + r;
+            if (line_idx < g_total_render_lines) {
+                fputs(g_render_lines[line_idx], stdout);
+            }
+            // Clear line to edge and move to next row
+            fputs("\033[K\n", stdout);
+        }
+
+        // Pinned Bottom Status Bar on row 'rows' (NO trailing newline!)
+        printf("\033[%d;1H", rows);
         printf("\x1b[48;5;235m\x1b[1m");
         if (g_search_mode) {
             printf("\x1b[38;5;220m  🔍 Search PROC: %s█   \x1b[38;5;245m(Esc: cancel, Enter: apply)", g_search_query);
@@ -1152,14 +1229,16 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         } else {
             printf("\x1b[38;5;220m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [↑/↓] Nav/Scroll | [/] Search | [s] Sort | [?] Help | [q] Quit");
         }
-        int cur_len = g_search_mode ? 25 + (int)strlen(g_search_query) : 80;
-        for (int i = cur_len; i < cols; i++) putchar(' ');
-        printf("\x1b[0m");
+        fputs("\x1b[K\x1b[0m", stdout);
+        fflush(stdout);
     } else {
+        // In --once mode, print all lines to stdout normally
+        for (int i = 0; i < g_total_render_lines; i++) {
+            printf("%s\n", g_render_lines[i]);
+        }
         printf("\n  Tip: Press '?' for memory help | 'q' to quit\n");
+        fflush(stdout);
     }
-
-    fflush(stdout);
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,7 +1480,10 @@ int main(int argc, char **argv) {
                 elapsed_ms += chunk;
             }
 
-            if (g_need_render) g_need_render = 0;
+            if (g_need_render) {
+                g_need_render = 0;
+                fputs("\033[2J", stdout);
+            }
         }
 
         restore_terminal();
