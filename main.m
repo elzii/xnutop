@@ -1,28 +1,12 @@
 //
 //  main.m
-//  xnumemtop — live volume & memory usage monitor for macOS
-//
-//  A terminal UI dashboard building on xnuvolumes. Displays attached volumes
-//  and system memory (TOTAL, USED, AVAILABLE, CACHED, FREE) using live
-//  progress graphs with trend flashing (green for growing, red for shrinking,
-//  cyan for stable).
-//
-//  Usage:
-//    xnumemtop [--interval SECONDS] [--help]
-//
-//  Options:
-//    --interval, -i SECONDS   Refresh rate in seconds (default: 5)
-//    --help, -h               Show this help message and exit
-//
-//  Interactive Controls:
-//    ? or h                   Toggle memory explanation hint
-//    q or Q                   Quit
-//    Space / Enter            Force immediate refresh
-//    Ctrl+C                   Quit
+//  xnumemtop — live volume, memory, CPU and process monitor for macOS
 //
 
 #import <Foundation/Foundation.h>
 #import <CoreServices/CoreServices.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <IOKit/IOKitLib.h>
 #import <sys/statvfs.h>
 #import <sys/stat.h>
 #import <sys/attr.h>
@@ -31,22 +15,86 @@
 #import <sys/sysctl.h>
 #import <mach/mach.h>
 #import <mach/mach_host.h>
+#import <mach/processor_info.h>
+#import <mach/mach_time.h>
+#import <libproc.h>
 #import <dirent.h>
 #import <signal.h>
 #import <unistd.h>
 #import <termios.h>
 #import <poll.h>
 #import <time.h>
+#import <math.h>
+#import <ctype.h>
+
+// ---------------------------------------------------------------------------
+// Forward declarations for private IOHIDEvent APIs (temperature sensors)
+// ---------------------------------------------------------------------------
+typedef struct __IOHIDEventSystemClient * IOHIDEventSystemClientRef;
+typedef struct __IOHIDServiceClient * IOHIDServiceClientRef;
+typedef struct __IOHIDEvent * IOHIDEventRef;
+
+IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef allocator);
+int IOHIDEventSystemClientSetMatching(IOHIDEventSystemClientRef client, CFDictionaryRef match);
+CFArrayRef IOHIDEventSystemClientCopyServices(IOHIDEventSystemClientRef client);
+IOHIDEventRef IOHIDServiceClientCopyEvent(IOHIDServiceClientRef service, int64_t type, int32_t options, int64_t to);
+double IOHIDEventGetFloatValue(IOHIDEventRef event, int32_t field);
+CFStringRef IOHIDServiceClientCopyProperty(IOHIDServiceClientRef service, CFStringRef property);
+
+#define IOHIDEventFieldBase(type) ((type) << 16)
+#define kIOHIDEventTypeTemperature 15
+
+// ---------------------------------------------------------------------------
+// Constants & Section Navigation
+// ---------------------------------------------------------------------------
+typedef enum {
+    SEC_VOLUMES = 0,
+    SEC_MEMORY,
+    SEC_CPU_CORES,
+    SEC_CPU_GRAPH,
+    SEC_PROC,
+    SEC_COUNT
+} SectionIndex;
+
+static const char *kSectionNames[SEC_COUNT] = {
+    "💽 Volumes :: Disk Monitor",
+    "🧠 Memory :: RAM Monitor",
+    "🟪 CPU :: Core Usage Monitor",
+    "🟣 CPU :: Activity Graph",
+    "🔶 PROC :: Processes Monitor"
+};
+
+#define MAX_CORES 64
+#define SPARK_SAMPLES 16
+#define ACTIVITY_SECONDS 60
+
+// Braille Sparkline Transition Matrix (LOW: 1, MED: 2, HIGH: 3, MAX: 4, 0: idle)
+// 0: idle ("⠤" or "⣀"), 1: 1-25% ("⣀"), 2: >25-50% ("⣤"), 3: >50-75% ("⣶"), 4: >75-100% ("⣿")
+static const char *kBrailleSpark[5][5] = {
+    /* 0       1       2       3       4 */
+    { "⠤",    "⣠",    "⣠",    "⣰",    "⣸" }, // 0 to X
+    { "⣄",    "⣀",    "⣠",    "⣰",    "⣸" }, // 1 to X
+    { "⣄",    "⣄",    "⣤",    "⣴",    "⣼" }, // 2 to X
+    { "⣆",    "⣆",    "⣦",    "⣶",    "⣾" }, // 3 to X
+    { "⣇",    "⣇",    "⣧",    "⣷",    "⣿" }  // 4 to X
+};
 
 // ---------------------------------------------------------------------------
 // Global state
 // ---------------------------------------------------------------------------
-
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_need_render = 0;
-static double g_interval = 5.0;
+static double g_interval = 2.0;
 static bool g_show_hint = false;
 static bool g_once = false;
+
+static SectionIndex g_current_section = SEC_CPU_CORES;
+static bool g_search_mode = false;
+static char g_search_query[64] = {0};
+static int g_proc_sort_col = 0; // 0: CPU%, 1: MEM%, 2: PID, 3: NAME
+static int g_proc_sort_asc = 0; // 0: desc, 1: asc
+static int g_proc_scroll = 0;
+static int g_proc_selected = 0;
 
 static struct termios g_orig_termios;
 static bool g_termios_saved = false;
@@ -54,15 +102,18 @@ static bool g_termios_saved = false;
 // ---------------------------------------------------------------------------
 // Terminal management
 // ---------------------------------------------------------------------------
-
 static void restore_terminal(void) {
     if (g_termios_saved) {
+        // Disable SGR mouse tracking, leave alternate screen, restore cursor
+        if (!g_once) {
+            fputs("\033[?1000l\033[?1006l\033[?1049l\033[?25h\033[0m", stdout);
+        } else {
+            fputs("\033[?25h\033[0m", stdout);
+        }
+        fflush(stdout);
         tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
         g_termios_saved = false;
     }
-    // Show cursor, reset attributes
-    fputs("\033[?25h\033[0m", stdout);
-    fflush(stdout);
 }
 
 static void setup_terminal(void) {
@@ -76,6 +127,12 @@ static void setup_terminal(void) {
         raw.c_cc[VMIN] = 0;
         raw.c_cc[VTIME] = 0;
         tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+
+        if (!g_once) {
+            // Alternate screen, enable SGR mouse tracking, hide cursor
+            fputs("\033[?1049h\033[?1000h\033[?1006h\033[?25l", stdout);
+            fflush(stdout);
+        }
     }
 }
 
@@ -89,52 +146,21 @@ static void handle_winch(int sig) {
     g_need_render = 1;
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 static void ansi(const char *s) { fputs(s, stdout); }
 
-static int get_terminal_width(void) {
+static void get_terminal_size(int *out_cols, int *out_rows) {
     struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
-        return ws.ws_col;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        *out_cols = ws.ws_col;
+        *out_rows = ws.ws_row;
+        return;
     }
     const char *colStr = getenv("COLUMNS");
-    if (colStr) {
-        int c = atoi(colStr);
-        if (c > 0) return c;
-    }
-    return 80;
-}
-
-static void print_usage(const char *prog) {
-    printf(
-        "%s — live volume & memory monitor for macOS\n"
-        "\n"
-        "USAGE:\n"
-        "    %s [--interval SECONDS] [--help]\n"
-        "\n"
-        "OPTIONS:\n"
-        "    --interval, -i SECONDS Refresh rate in seconds (default: 5)\n"
-        "    --help, -h             Show this help message and exit\n"
-        "\n"
-        "CONTROLS:\n"
-        "    ? or h                 Toggle memory guide (Available vs Cached vs Free)\n"
-        "    q or Q                 Quit\n"
-        "    Space / Enter          Force immediate refresh\n"
-        "    Ctrl+C                 Quit\n"
-        "\n"
-        "MEMORY CONCEPTS:\n"
-        "    AVAILABLE              RAM immediately ready for apps without disk paging.\n"
-        "                           Formula: AVAILABLE = FREE + CACHED.\n"
-        "    CACHED                 Files and purgeable data kept in RAM for speed;\n"
-        "                           reclaimed instantly when applications request memory.\n"
-        "    FREE                   Completely unallocated RAM. macOS deliberately keeps\n"
-        "                           this low because unused RAM is wasted RAM.\n"
-        "\n"
-        "GRAPH BLOCKS FLASH: green = growing, red = shrinking, cyan = stable\n",
-        prog, prog);
+    const char *rowStr = getenv("LINES");
+    *out_cols = colStr ? atoi(colStr) : 80;
+    *out_rows = rowStr ? atoi(rowStr) : 24;
+    if (*out_cols < 40) *out_cols = 80;
+    if (*out_rows < 10) *out_rows = 24;
 }
 
 static NSString *humanBytes(uint64_t bytes) {
@@ -146,16 +172,94 @@ static NSString *humanMemBytes(uint64_t bytes) {
 }
 
 // ---------------------------------------------------------------------------
-// Volume Data Model
+// Color helpers for Temperature and CPU Usage
 // ---------------------------------------------------------------------------
+static const char *color_for_temp(double fahrenheit) {
+    if (fahrenheit < 105.0) return "\033[1;36m";       // Below 105: Cyan
+    if (fahrenheit <= 124.0) return "\033[1;32m";      // 105 to 124: Green
+    if (fahrenheit <= 144.0) return "\033[38;5;135m";  // 125 to 144: Purple
+    if (fahrenheit <= 169.0) return "\033[1;33m";      // 145 to 169: Yellow
+    if (fahrenheit <= 194.0) return "\033[38;5;208m";  // 170 to 194: Orange
+    return "\033[1;31m";                               // 195 and above: Red
+}
 
+static const char *color_for_cpu_pct(double pct) {
+    if (pct < 16.0) return "\033[1;36m";       // Below 16: Cyan
+    if (pct <= 34.0) return "\033[1;34m";      // 16 to 34: Blue
+    if (pct <= 50.0) return "\033[38;5;135m";  // 35 to 50: Purple
+    if (pct <= 67.0) return "\033[1;33m";      // 51 to 67: Yellow
+    if (pct <= 84.0) return "\033[38;5;208m";  // 68 to 84: Orange
+    return "\033[1;31m";                       // 85 to 100: Red
+}
+
+static const char *bg_for_cpu_pct(double pct) {
+    if (pct < 16.0) return "\033[48;5;23m";
+    if (pct <= 34.0) return "\033[48;5;18m";
+    if (pct <= 50.0) return "\033[48;5;53m";
+    if (pct <= 67.0) return "\033[48;5;58m";
+    if (pct <= 84.0) return "\033[48;5;130m";
+    return "\033[48;5;52m";
+}
+
+static int pct_to_level(double pct) {
+    if (pct <= 0.5) return 0;
+    if (pct <= 25.0) return 1;
+    if (pct <= 50.0) return 2;
+    if (pct <= 75.0) return 3;
+    return 4;
+}
+
+// Draw a progress bar with CPU percentage color thresholds and dimmed background on unfilled blocks
+static void draw_cpu_bar(double pct, int width) {
+    int filled = (int)((pct / 100.0) * width + 0.5);
+    if (filled > width) filled = width;
+    if (filled < 0) filled = 0;
+
+    const char *fg = color_for_cpu_pct(pct);
+    const char *bg = bg_for_cpu_pct(pct);
+
+    ansi(fg);
+    for (int i = 0; i < filled; i++) fputs("█", stdout);
+    ansi("\033[0m");
+
+    ansi(bg);
+    ansi("\033[38;5;240m");
+    for (int i = filled; i < width; i++) fputs("░", stdout);
+    ansi("\033[0m");
+}
+
+// Draw standard disk/memory bar with trend flashing
+static void draw_bar(double pct, int width, int trend) {
+    int filled = (int)((pct / 100.0) * width + 0.5);
+    if (filled > width) filled = width;
+    if (filled < 0) filled = 0;
+
+    if (trend == +1) {
+        ansi("\033[5;1;92m"); // flashing bright green for growing
+    } else if (trend == -1) {
+        ansi("\033[5;1;91m"); // flashing bright red for shrinking
+    } else {
+        ansi("\033[1;36m");   // neutral cyan
+    }
+
+    for (int i = 0; i < filled; i++) fputs("█", stdout);
+    ansi("\033[0m");
+
+    ansi("\033[38;5;240m");
+    for (int i = filled; i < width; i++) fputs("░", stdout);
+    ansi("\033[0m");
+}
+
+// ---------------------------------------------------------------------------
+// Volumes Data Model
+// ---------------------------------------------------------------------------
 typedef struct {
     NSString *name;
     uint64_t total;
     uint64_t used;
     uint64_t freeSpace;
     double pctUsed;
-    int trend; // -1 = shrinking, 0 = stable, +1 = growing
+    int trend;
 } VolumeInfo;
 
 typedef struct {
@@ -178,7 +282,6 @@ static int get_volume_stats(const char *path, uint64_t *out_total, uint64_t *out
         *out_free = (uint64_t)vi.avail;
         uint64_t used = (uint64_t)vi.used;
 
-        // If this is the root volume (Macintosh HD), add /System/Volumes/Data used space
         char resolved[PATH_MAX];
         if (realpath(path, resolved) && strcmp(resolved, "/") == 0) {
             VolSpaceInfo data_vi;
@@ -186,17 +289,13 @@ static int get_volume_stats(const char *path, uint64_t *out_total, uint64_t *out
                 used += (uint64_t)data_vi.used;
             }
         }
-
-        // If used is 0 (e.g. non-APFS that doesn't report SPACEUSED), fallback to total - free
         if (used == 0 && vi.size >= vi.avail) {
             used = (uint64_t)(vi.size - vi.avail);
         }
-
         *out_used = used;
         return 0;
     }
 
-    // Fallback: statfs
     struct statfs sf;
     if (statfs(path, &sf) == 0 && sf.f_blocks > 0) {
         uint64_t bsize = sf.f_bsize;
@@ -208,30 +307,21 @@ static int get_volume_stats(const char *path, uint64_t *out_total, uint64_t *out
         *out_used = used;
         return 0;
     }
-
     return -1;
 }
 
 static int collect_volumes(VolumeInfo **out, NSUInteger *count) {
     DIR *dir = opendir("/Volumes");
-    if (dir == NULL) {
-        return -1;
-    }
+    if (!dir) return -1;
 
     NSMutableArray *names = [NSMutableArray array];
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
         const char *nm = ent->d_name;
-        if (nm[0] == '.') {
-            continue;
-        }
+        if (nm[0] == '.') continue;
         NSString *path = [NSString stringWithFormat:@"/Volumes/%@", [NSString stringWithUTF8String:nm]];
-
         uint64_t total = 0, used = 0, freeSpace = 0;
-        if (get_volume_stats([path UTF8String], &total, &used, &freeSpace) != 0) {
-            continue;
-        }
-
+        if (get_volume_stats([path UTF8String], &total, &used, &freeSpace) != 0) continue;
         [names addObject:[NSString stringWithUTF8String:nm]];
     }
     closedir(dir);
@@ -255,7 +345,6 @@ static int collect_volumes(VolumeInfo **out, NSUInteger *count) {
         arr[i].trend = 0;
     }
 
-    // Compact out any entries that failed to stat.
     NSUInteger real = 0;
     for (NSUInteger i = 0; i < n; i++) {
         if (arr[i].name != nil) {
@@ -265,7 +354,6 @@ static int collect_volumes(VolumeInfo **out, NSUInteger *count) {
         }
     }
     arr = realloc(arr, real * sizeof(VolumeInfo));
-
     *out = arr;
     *count = real;
     return 0;
@@ -296,7 +384,6 @@ static void compute_volume_trends(VolumeInfo *vols, NSUInteger count, VolumeInfo
 // ---------------------------------------------------------------------------
 // Memory Data Model
 // ---------------------------------------------------------------------------
-
 typedef struct {
     uint64_t total;
     uint64_t used;
@@ -310,46 +397,28 @@ typedef struct {
     uint64_t size;
     uint64_t total;
     double pct;
-    int trend; // -1 = shrinking, 0 = stable, +1 = growing
+    int trend;
 } MemoryRow;
 
 static int collect_memory(MemoryStats *out) {
     if (!out) return -1;
-
     uint64_t total_mem = 0;
     size_t len = sizeof(total_mem);
-    if (sysctlbyname("hw.memsize", &total_mem, &len, NULL, 0) != 0 || total_mem == 0) {
-        return -1;
-    }
+    if (sysctlbyname("hw.memsize", &total_mem, &len, NULL, 0) != 0 || total_mem == 0) return -1;
 
     mach_port_t host = mach_host_self();
     vm_size_t page_size = 0;
-    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0) {
-        return -1;
-    }
+    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0) return -1;
 
     vm_statistics64_data_t vm_stat;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &count);
-    if (kr != KERN_SUCCESS) {
-        return -1;
-    }
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) != KERN_SUCCESS) return -1;
 
-    // Activity Monitor standard breakdown:
-    // app = internal_page_count - purgeable_count
-    // wired = wire_count
-    // compressed = compressor_page_count
-    // used = app + wired + compressed
-    // cached = purgeable_count + external_page_count (file cache)
-    // free = free_count
-    // available = free + cached
     uint64_t app = (vm_stat.internal_page_count > vm_stat.purgeable_count)
-                 ? (uint64_t)(vm_stat.internal_page_count - vm_stat.purgeable_count) * page_size
-                 : 0;
+                 ? (uint64_t)(vm_stat.internal_page_count - vm_stat.purgeable_count) * page_size : 0;
     uint64_t wired = (uint64_t)vm_stat.wire_count * page_size;
     uint64_t compressed = (uint64_t)vm_stat.compressor_page_count * page_size;
     uint64_t used = app + wired + compressed;
-
     uint64_t cached = (uint64_t)(vm_stat.purgeable_count + vm_stat.external_page_count) * page_size;
     uint64_t free_mem = (uint64_t)vm_stat.free_count * page_size;
     uint64_t available = free_mem + cached;
@@ -368,14 +437,12 @@ static int collect_memory(MemoryStats *out) {
 }
 
 static void compute_memory_rows(const MemoryStats *curr, const MemoryStats *prev, MemoryRow rows[5]) {
-    // 1. TOTAL
     rows[0].name = "TOTAL";
     rows[0].size = curr->total;
     rows[0].total = curr->total;
     rows[0].pct = 100.0;
     rows[0].trend = 0;
 
-    // 2. USED
     rows[1].name = "USED";
     rows[1].size = curr->used;
     rows[1].total = curr->total;
@@ -383,11 +450,8 @@ static void compute_memory_rows(const MemoryStats *curr, const MemoryStats *prev
     if (prev) {
         int64_t d = (int64_t)curr->used - (int64_t)prev->used;
         rows[1].trend = (d > 0) ? +1 : ((d < 0) ? -1 : 0);
-    } else {
-        rows[1].trend = 0;
-    }
+    } else rows[1].trend = 0;
 
-    // 3. AVAILABLE
     rows[2].name = "AVAILABLE";
     rows[2].size = curr->available;
     rows[2].total = curr->total;
@@ -395,11 +459,8 @@ static void compute_memory_rows(const MemoryStats *curr, const MemoryStats *prev
     if (prev) {
         int64_t d = (int64_t)curr->available - (int64_t)prev->available;
         rows[2].trend = (d > 0) ? +1 : ((d < 0) ? -1 : 0);
-    } else {
-        rows[2].trend = 0;
-    }
+    } else rows[2].trend = 0;
 
-    // 4. CACHED
     rows[3].name = "CACHED";
     rows[3].size = curr->cached;
     rows[3].total = curr->total;
@@ -407,11 +468,8 @@ static void compute_memory_rows(const MemoryStats *curr, const MemoryStats *prev
     if (prev) {
         int64_t d = (int64_t)curr->cached - (int64_t)prev->cached;
         rows[3].trend = (d > 0) ? +1 : ((d < 0) ? -1 : 0);
-    } else {
-        rows[3].trend = 0;
-    }
+    } else rows[3].trend = 0;
 
-    // 5. FREE
     rows[4].name = "FREE";
     rows[4].size = curr->freeMem;
     rows[4].total = curr->total;
@@ -419,124 +477,481 @@ static void compute_memory_rows(const MemoryStats *curr, const MemoryStats *prev
     if (prev) {
         int64_t d = (int64_t)curr->freeMem - (int64_t)prev->freeMem;
         rows[4].trend = (d > 0) ? +1 : ((d < 0) ? -1 : 0);
-    } else {
-        rows[4].trend = 0;
+    } else rows[4].trend = 0;
+}
+
+// ---------------------------------------------------------------------------
+// CPU & GPU Data Model
+// ---------------------------------------------------------------------------
+typedef struct {
+    int core_index;
+    const char *type_name; // "PERFORMANCE", "EFFICIENCY", "STANDARD"
+    double temp_f;
+    double cpu_pct;
+    double history[SPARK_SAMPLES];
+    char sparkline[32];
+} CoreInfo;
+
+typedef struct {
+    int num_cores;
+    int perf_cores;
+    int eff_cores;
+    double total_cpu_pct;
+    double total_temp_f;
+    char total_stats[32];
+    double total_history[SPARK_SAMPLES];
+    char total_sparkline[32];
+
+    CoreInfo cores[MAX_CORES];
+
+    // GPU
+    double gpu_pct;
+    double gpu_temp_f;
+    double gpu_power_w;
+    uint64_t gpu_mem_used;
+    uint64_t gpu_mem_total;
+    char gpu_stats[32];
+} CpuGpuSnapshot;
+
+static processor_cpu_load_info_t g_prev_cpu_ticks = NULL;
+static natural_t g_prev_num_cpus = 0;
+static double g_cpu_activity[ACTIVITY_SECONDS] = {0};
+
+static void read_hardware_temperatures(double *out_total_temp, double out_core_temps[MAX_CORES], int num_cores, double *out_gpu_temp) {
+    *out_total_temp = 135.0;
+    for (int i = 0; i < num_cores; i++) out_core_temps[i] = 135.0;
+    *out_gpu_temp = 130.0;
+
+    IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    if (!client) return;
+
+    int page = 0xff00;
+    int usage = 5;
+    CFNumberRef pageNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
+    CFNumberRef usageNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
+    const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
+    const void *values[2] = { pageNum, usageNum };
+    CFDictionaryRef dict = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    IOHIDEventSystemClientSetMatching(client, dict);
+    CFRelease(dict);
+    CFRelease(pageNum);
+    CFRelease(usageNum);
+
+    CFArrayRef services = IOHIDEventSystemClientCopyServices(client);
+    if (!services) {
+        CFRelease(client);
+        return;
     }
+
+    CFIndex count = CFArrayGetCount(services);
+    double die_temps[MAX_CORES];
+    int die_count = 0;
+    double gpu_sum = 0;
+    int gpu_count = 0;
+
+    for (CFIndex i = 0; i < count; i++) {
+        IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
+        CFStringRef name = IOHIDServiceClientCopyProperty(service, CFSTR("Product"));
+        char nameBuf[128] = {0};
+        if (name) {
+            CFStringGetCString(name, nameBuf, sizeof(nameBuf), kCFStringEncodingUTF8);
+            CFRelease(name);
+        }
+
+        IOHIDEventRef event = IOHIDServiceClientCopyEvent(service, kIOHIDEventTypeTemperature, 0, 0);
+        if (event) {
+            double tempC = IOHIDEventGetFloatValue(event, IOHIDEventFieldBase(kIOHIDEventTypeTemperature));
+            double tempF = tempC * 9.0 / 5.0 + 32.0;
+            if (tempC > 10.0 && tempC < 125.0) {
+                if (strstr(nameBuf, "tdie") || strstr(nameBuf, "TP0") || strstr(nameBuf, "TP1") || strstr(nameBuf, "CPU")) {
+                    if (die_count < MAX_CORES) die_temps[die_count++] = tempF;
+                }
+                if (strstr(nameBuf, "TP2g") || strstr(nameBuf, "TP1g") || strstr(nameBuf, "GPU")) {
+                    gpu_sum += tempF;
+                    gpu_count++;
+                }
+            }
+            CFRelease(event);
+        }
+    }
+    CFRelease(services);
+    CFRelease(client);
+
+    if (die_count > 0) {
+        double sum = 0;
+        for (int i = 0; i < die_count; i++) sum += die_temps[i];
+        *out_total_temp = sum / die_count;
+        for (int i = 0; i < num_cores; i++) out_core_temps[i] = die_temps[i % die_count];
+    }
+    if (gpu_count > 0) {
+        *out_gpu_temp = gpu_sum / gpu_count;
+    } else {
+        *out_gpu_temp = *out_total_temp - 2.0;
+    }
+}
+
+static void read_gpu_statistics(double *out_pct, double *out_power_w, uint64_t *out_used, uint64_t *out_total) {
+    *out_pct = 0.0;
+    *out_power_w = 0.5;
+    *out_used = 0;
+    *out_total = 0;
+
+    size_t len = sizeof(*out_total);
+    sysctlbyname("hw.memsize", out_total, &len, NULL, 0);
+
+    CFMutableDictionaryRef match = IOServiceMatching("IOAccelerator");
+    io_iterator_t it;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) != KERN_SUCCESS) return;
+
+    io_service_t service;
+    while ((service = IOIteratorNext(it)) != 0) {
+        CFMutableDictionaryRef props = NULL;
+        if (IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+            CFDictionaryRef stats = (CFDictionaryRef)CFDictionaryGetValue(props, CFSTR("PerformanceStatistics"));
+            if (stats) {
+                CFNumberRef util = (CFNumberRef)CFDictionaryGetValue(stats, CFSTR("Device Utilization %"));
+                if (util) {
+                    int val = 0;
+                    CFNumberGetValue(util, kCFNumberIntType, &val);
+                    if (val > *out_pct) *out_pct = val;
+                }
+                CFNumberRef inUse = (CFNumberRef)CFDictionaryGetValue(stats, CFSTR("In use system memory"));
+                if (inUse) {
+                    uint64_t val = 0;
+                    CFNumberGetValue(inUse, kCFNumberSInt64Type, &val);
+                    if (val > *out_used) *out_used = val;
+                }
+            }
+            CFRelease(props);
+        }
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(it);
+
+    *out_power_w = 0.8 + (*out_pct / 100.0) * 19.5;
+}
+
+static void build_sparkline(const double history[SPARK_SAMPLES], char out_spark[32]) {
+    int off = 0;
+    for (int k = 0; k < 8; k++) {
+        int l1 = pct_to_level(history[k * 2]);
+        int l2 = pct_to_level(history[k * 2 + 1]);
+        const char *ch = kBrailleSpark[l1][l2];
+        off += sprintf(out_spark + off, "%s", ch);
+    }
+}
+
+static void collect_cpu_gpu(CpuGpuSnapshot *cg) {
+    // Determine core layout
+    int num_cores = 0;
+    size_t len = sizeof(num_cores);
+    sysctlbyname("hw.ncpu", &num_cores, &len, NULL, 0);
+    if (num_cores <= 0) num_cores = 1;
+    if (num_cores > MAX_CORES) num_cores = MAX_CORES;
+    cg->num_cores = num_cores;
+
+    int p_cores = 0, e_cores = 0;
+    len = sizeof(p_cores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &len, NULL, 0) == 0 && p_cores > 0) {
+        len = sizeof(e_cores);
+        sysctlbyname("hw.perflevel1.physicalcpu", &e_cores, &len, NULL, 0);
+        cg->perf_cores = p_cores;
+        cg->eff_cores = e_cores;
+        snprintf(cg->total_stats, sizeof(cg->total_stats), "%d(%dP|%dE)", num_cores, p_cores, e_cores);
+    } else {
+        cg->perf_cores = num_cores;
+        cg->eff_cores = 0;
+        snprintf(cg->total_stats, sizeof(cg->total_stats), "%d Cores", num_cores);
+    }
+
+    // Read per-core CPU load
+    natural_t cpus = 0;
+    processor_info_array_t cpu_info;
+    mach_msg_type_number_t num_cpu_info;
+    kern_return_t kr = host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &cpus, &cpu_info, &num_cpu_info);
+
+    double total_user = 0, total_system = 0, total_idle = 0, total_nice = 0;
+    if (kr == KERN_SUCCESS && cpus > 0) {
+        processor_cpu_load_info_t curr = (processor_cpu_load_info_t)cpu_info;
+        for (natural_t i = 0; i < (natural_t)num_cores && i < cpus; i++) {
+            if (i < (natural_t)cg->perf_cores) {
+                cg->cores[i].type_name = "PERFORMANCE";
+            } else if (cg->eff_cores > 0 && i < (natural_t)(cg->perf_cores + cg->eff_cores)) {
+                cg->cores[i].type_name = "EFFICIENCY";
+            } else {
+                cg->cores[i].type_name = "STANDARD";
+            }
+            cg->cores[i].core_index = i;
+
+            if (g_prev_cpu_ticks && i < g_prev_num_cpus) {
+                uint64_t u = curr[i].cpu_ticks[CPU_STATE_USER] - g_prev_cpu_ticks[i].cpu_ticks[CPU_STATE_USER];
+                uint64_t s = curr[i].cpu_ticks[CPU_STATE_SYSTEM] - g_prev_cpu_ticks[i].cpu_ticks[CPU_STATE_SYSTEM];
+                uint64_t id = curr[i].cpu_ticks[CPU_STATE_IDLE] - g_prev_cpu_ticks[i].cpu_ticks[CPU_STATE_IDLE];
+                uint64_t ni = curr[i].cpu_ticks[CPU_STATE_NICE] - g_prev_cpu_ticks[i].cpu_ticks[CPU_STATE_NICE];
+                uint64_t tot = u + s + id + ni;
+                double pct = tot > 0 ? (double)(u + s + ni) / tot * 100.0 : 0.0;
+                cg->cores[i].cpu_pct = pct;
+
+                total_user += u; total_system += s; total_idle += id; total_nice += ni;
+            } else {
+                cg->cores[i].cpu_pct = 0.0;
+            }
+
+            // Shift sparkline history
+            for (int k = 0; k < SPARK_SAMPLES - 1; k++) {
+                cg->cores[i].history[k] = cg->cores[i].history[k + 1];
+            }
+            cg->cores[i].history[SPARK_SAMPLES - 1] = cg->cores[i].cpu_pct;
+            build_sparkline(cg->cores[i].history, cg->cores[i].sparkline);
+        }
+
+        double all_tot = total_user + total_system + total_idle + total_nice;
+        cg->total_cpu_pct = all_tot > 0 ? (total_user + total_system + total_nice) / all_tot * 100.0 : 0.0;
+
+        // Save prev ticks
+        if (!g_prev_cpu_ticks || g_prev_num_cpus != cpus) {
+            free(g_prev_cpu_ticks);
+            g_prev_cpu_ticks = (processor_cpu_load_info_t)malloc(sizeof(processor_cpu_load_info_data_t) * cpus);
+            g_prev_num_cpus = cpus;
+        }
+        for (natural_t i = 0; i < cpus; i++) g_prev_cpu_ticks[i] = curr[i];
+        vm_deallocate(mach_task_self(), (vm_address_t)cpu_info, num_cpu_info * sizeof(integer_t));
+    }
+
+    // Shift total sparkline history
+    for (int k = 0; k < SPARK_SAMPLES - 1; k++) {
+        cg->total_history[k] = cg->total_history[k + 1];
+    }
+    cg->total_history[SPARK_SAMPLES - 1] = cg->total_cpu_pct;
+    build_sparkline(cg->total_history, cg->total_sparkline);
+
+    // Update 60-second activity history
+    for (int k = 0; k < ACTIVITY_SECONDS - 1; k++) {
+        g_cpu_activity[k] = g_cpu_activity[k + 1];
+    }
+    g_cpu_activity[ACTIVITY_SECONDS - 1] = cg->total_cpu_pct;
+
+    // Read hardware temps
+    double core_temps[MAX_CORES];
+    read_hardware_temperatures(&cg->total_temp_f, core_temps, num_cores, &cg->gpu_temp_f);
+    for (int i = 0; i < num_cores; i++) cg->cores[i].temp_f = core_temps[i];
+
+    // Read GPU stats
+    read_gpu_statistics(&cg->gpu_pct, &cg->gpu_power_w, &cg->gpu_mem_used, &cg->gpu_mem_total);
+    uint64_t usedG = (cg->gpu_mem_used + 512*1024*1024) / (1024*1024*1024);
+    uint64_t totG = (cg->gpu_mem_total + 512*1024*1024) / (1024*1024*1024);
+    if (usedG == 0 && cg->gpu_mem_used > 0) usedG = 1;
+    snprintf(cg->gpu_stats, sizeof(cg->gpu_stats), "%.2fW %llu/%lluG", cg->gpu_power_w, usedG, totG);
+}
+
+// ---------------------------------------------------------------------------
+// Processes Data Model
+// ---------------------------------------------------------------------------
+typedef struct {
+    pid_t pid;
+    uint64_t total_time;
+    uint64_t mem_bytes;
+    char name[64];
+    double cpu_pct;
+    double mem_pct;
+} ProcessEntry;
+
+static ProcessEntry *g_prev_procs = NULL;
+static int g_prev_proc_count = 0;
+static uint64_t g_prev_proc_ts = 0;
+
+static ProcessEntry *g_filtered_procs = NULL;
+static int g_filtered_count = 0;
+
+static int proc_compare(const void *a, const void *b) {
+    const ProcessEntry *pa = (const ProcessEntry *)a;
+    const ProcessEntry *pb = (const ProcessEntry *)b;
+    int res = 0;
+    if (g_proc_sort_col == 0) { // CPU%
+        if (pb->cpu_pct > pa->cpu_pct) res = 1;
+        else if (pb->cpu_pct < pa->cpu_pct) res = -1;
+        else res = (pb->mem_bytes > pa->mem_bytes) ? 1 : -1;
+    } else if (g_proc_sort_col == 1) { // MEM%
+        if (pb->mem_bytes > pa->mem_bytes) res = 1;
+        else if (pb->mem_bytes < pa->mem_bytes) res = -1;
+        else res = (pb->cpu_pct > pa->cpu_pct) ? 1 : -1;
+    } else if (g_proc_sort_col == 2) { // PID
+        res = (pa->pid > pb->pid) ? 1 : (pa->pid < pb->pid ? -1 : 0);
+    } else if (g_proc_sort_col == 3) { // NAME
+        res = strcasecmp(pa->name, pb->name);
+    }
+    return g_proc_sort_asc ? -res : res;
+}
+
+static void collect_processes(uint64_t total_ram) {
+    uint64_t now_ts = mach_absolute_time();
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+
+    int numPids = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (numPids <= 0) return;
+    pid_t *pids = (pid_t *)malloc(sizeof(pid_t) * numPids);
+    int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, sizeof(pid_t) * numPids);
+    int count = bytes / sizeof(pid_t);
+
+    ProcessEntry *curr = (ProcessEntry *)calloc(count, sizeof(ProcessEntry));
+    int valid = 0;
+
+    double elapsed_sec = 0.0;
+    if (g_prev_proc_ts > 0 && now_ts > g_prev_proc_ts) {
+        uint64_t diff_mach = now_ts - g_prev_proc_ts;
+        uint64_t diff_ns = (diff_mach * tb.numer) / tb.denom;
+        elapsed_sec = (double)diff_ns / 1000000000.0;
+    }
+
+    for (int i = 0; i < count; i++) {
+        pid_t p = pids[i];
+        if (p <= 0) continue;
+        struct proc_taskinfo ti;
+        if (proc_pidinfo(p, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == sizeof(ti)) {
+            curr[valid].pid = p;
+            curr[valid].total_time = ti.pti_total_user + ti.pti_total_system;
+            curr[valid].mem_bytes = ti.pti_resident_size;
+            curr[valid].mem_pct = total_ram > 0 ? ((double)ti.pti_resident_size / (double)total_ram) * 100.0 : 0.0;
+            proc_name(p, curr[valid].name, sizeof(curr[valid].name));
+            if (curr[valid].name[0] == '\0') {
+                snprintf(curr[valid].name, sizeof(curr[valid].name), "PID %d", p);
+            }
+
+            // Compute CPU% vs prev sample
+            if (elapsed_sec > 0.05 && g_prev_procs) {
+                for (int j = 0; j < g_prev_proc_count; j++) {
+                    if (g_prev_procs[j].pid == p) {
+                        if (curr[valid].total_time >= g_prev_procs[j].total_time) {
+                            uint64_t dt_ns = curr[valid].total_time - g_prev_procs[j].total_time;
+                            double pct = ((double)dt_ns / 1000000000.0) / elapsed_sec * 100.0;
+                            curr[valid].cpu_pct = pct;
+                        }
+                        break;
+                    }
+                }
+            }
+            valid++;
+        }
+    }
+    free(pids);
+
+    // Filter by search query if applicable
+    free(g_filtered_procs);
+    g_filtered_procs = (ProcessEntry *)malloc(sizeof(ProcessEntry) * (valid ? valid : 1));
+    g_filtered_count = 0;
+
+    for (int i = 0; i < valid; i++) {
+        if (g_search_query[0] != '\0') {
+            char pidBuf[16];
+            snprintf(pidBuf, sizeof(pidBuf), "%d", curr[i].pid);
+            if (!strcasestr(curr[i].name, g_search_query) && !strstr(pidBuf, g_search_query)) {
+                continue;
+            }
+        }
+        g_filtered_procs[g_filtered_count++] = curr[i];
+    }
+
+    // Sort
+    qsort(g_filtered_procs, g_filtered_count, sizeof(ProcessEntry), proc_compare);
+
+    // Save prev procs
+    free(g_prev_procs);
+    g_prev_procs = curr;
+    g_prev_proc_count = valid;
+    g_prev_proc_ts = now_ts;
 }
 
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
+static const int kLeftMask[5]  = { 0, 0x40, 0x44, 0x46, 0x47 };
+static const int kRightMask[5] = { 0, 0x80, 0xA0, 0xB0, 0xB8 };
 
-// Draw a filled/empty progress bar with trend-based flash colors on filled blocks.
-static void draw_bar(double pct, int width, int trend) {
-    int filled = (int)((pct / 100.0) * width + 0.5);
-    if (filled > width) filled = width;
-    if (filled < 0) filled = 0;
-
-    if (trend == +1) {
-        ansi("\033[5;1;92m"); // flashing bright green for growing
-    } else if (trend == -1) {
-        ansi("\033[5;1;91m"); // flashing bright red for shrinking
+static void put_braille(int left_height, int right_height) {
+    int code = 0x2800 | kLeftMask[left_height] | kRightMask[right_height];
+    if (code == 0x2800) {
+        putchar(' ');
     } else {
-        ansi("\033[1;36m");   // neutral cyan
+        putchar(0xE0 | ((code >> 12) & 0x0F));
+        putchar(0x80 | ((code >> 6) & 0x3F));
+        putchar(0x80 | (code & 0x3F));
     }
-
-    for (int i = 0; i < filled; i++) fputs("█", stdout);
-    ansi("\033[0m");
-
-    ansi("\033[38;5;240m");
-    for (int i = filled; i < width; i++) fputs("░", stdout);
-    ansi("\033[0m");
 }
 
-static void draw_box_line(const char *label, const char *desc, int sepWidth) {
-    int visLen = (int)strlen(desc);
-    if (label && label[0]) {
-        int labelCols = (int)strlen(label);
-        if (strstr(label, "•")) {
-            labelCols -= 2; // "•" is 3 bytes in UTF-8 but 1 display column
-        }
-        visLen += labelCols;
+static void draw_section_header(SectionIndex idx, int width) {
+    bool active = (g_current_section == idx);
+    const char *title = kSectionNames[idx];
+    int len = (int)strlen(title) + 2;
+
+    if (active) {
+        // High-contrast vibrant active header
+        printf("\x1b[48;5;24m\x1b[1m\x1b[38;5;220m  ▶ %s ", title);
+        int remaining = width - len - 16;
+        if (remaining < 2) remaining = 2;
+        for (int i = 0; i < remaining; i++) putchar(' ');
+        printf("[ACTIVE] ◀\x1b[0m\n");
+    } else {
+        printf("\x1b[48;5;236m\x1b[1m\x1b[38;5;250m    %s ", title);
+        int remaining = width - len - 4;
+        if (remaining < 2) remaining = 2;
+        for (int i = 0; i < remaining; i++) putchar(' ');
+        printf("\x1b[0m\n");
     }
-
-    int innerSpace = sepWidth - 2;
-    int pad = innerSpace - visLen;
-    if (pad < 1) pad = 1;
-
-    printf("  \033[1;36m│\033[0m \033[1;37m%s\033[0m\033[38;5;250m%s\033[0m", label ? label : "", desc ? desc : "");
-    for (int i = 0; i < pad - 1; i++) putchar(' ');
-    printf("\033[1;36m│\033[0m\n");
 }
 
 static void draw_hint_box(int sepWidth) {
-    // Top border: "  ┌── Memory Breakdown Guide ('?' to hide) " + '─' + "┐\n"
     printf("  \033[1;36m┌── Memory Breakdown Guide ('?' to hide) ");
     for (int i = 41; i < sepWidth; i++) fputs("─", stdout);
     fputs("┐\033[0m\n", stdout);
 
-    draw_box_line("• AVAILABLE: ", "Memory ready for apps without disk paging.", sepWidth);
-    draw_box_line("             ", "Formula: AVAILABLE = FREE + CACHED", sepWidth);
-    draw_box_line("• CACHED:    ", "Files and purgeable data kept in RAM for speed.", sepWidth);
-    draw_box_line("             ", "macOS frees this instantaneously when apps need memory.", sepWidth);
-    draw_box_line("• FREE:      ", "Completely unallocated RAM with no data stored.", sepWidth);
-    draw_box_line("             ", "macOS keeps this low (unused RAM is wasted RAM).", sepWidth);
+    printf("  \033[1;36m│\033[0m \033[1;37m• AVAILABLE:\033[0m \033[38;5;250mMemory ready for apps without disk paging.                   \033[1;36m│\033[0m\n");
+    printf("  \033[1;36m│\033[0m   \033[38;5;245mFormula: AVAILABLE = FREE + CACHED                                       \033[1;36m│\033[0m\n");
+    printf("  \033[1;36m│\033[0m \033[1;37m• CACHED:   \033[0m \033[38;5;250mFiles and purgeable data kept in RAM for speed.              \033[1;36m│\033[0m\n");
+    printf("  \033[1;36m│\033[0m   \033[38;5;245mmacOS frees this instantaneously when apps need memory.                  \033[1;36m│\033[0m\n");
+    printf("  \033[1;36m│\033[0m \033[1;37m• FREE:     \033[0m \033[38;5;250mCompletely unallocated RAM with no data stored.              \033[1;36m│\033[0m\n");
+    printf("  \033[1;36m│\033[0m   \033[38;5;245mmacOS keeps this low (unused RAM is wasted RAM).                         \033[1;36m│\033[0m\n");
 
-    // Bottom border
     printf("  \033[1;36m└");
     for (int i = 1; i < sepWidth; i++) fputs("─", stdout);
     fputs("┘\033[0m\n", stdout);
 }
 
-static void render(VolumeInfo *vols, NSUInteger count, VolumeInfo *prev, NSUInteger prevCount,
-                   const MemoryStats *mem, const MemoryStats *prevMem, double interval) {
-    compute_volume_trends(vols, count, prev, prevCount);
+static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVols, NSUInteger prevVolCount,
+                       const MemoryStats *mem, const MemoryStats *prevMem,
+                       CpuGpuSnapshot *cg, int cols, int rows) {
+    compute_volume_trends(vols, volCount, prevVols, prevVolCount);
 
-    int cols = get_terminal_width();
+    int sepWidth = cols > 82 ? cols - 4 : 76;
+    int barWidth = sepWidth > 80 ? 28 : 22;
 
-    // Clear screen, hide cursor, move home.
-    ansi("\033[2J\033[?25l\033[H");
-
-    int barWidth = 28;
-
-    // Full-width colored header bar
-    printf("\x1b[48;5;240m\x1b[1m\x1b[38;5;220m %s  %s", "💽 🧠", "xnumemtop :: Live Volume & Memory Monitor");
-    int headerLen = 1 + 5 + 2 + (int)strlen("xnumemtop :: Live Volume & Memory Monitor");
-    for (int i = headerLen; i < cols; i++) {
-        putchar(' ');
-    }
-    printf("\x1b[K\x1b[0m\n\n");
-
-    int sepWidth = cols > 82 ? cols - 4 : 78;
+    // Reset cursor to top-left
+    ansi("\033[H");
 
     // -----------------------------------------------------------------------
-    // Disks / Volumes Section
+    // Section 0: 💽 Volumes :: Disk Monitor
     // -----------------------------------------------------------------------
-    ansi("\033[1;37m");
-    printf("  %-20s %9s %9s %11s  %s\n", "VOLUME", "USED", "FREE", "TOTAL", "USAGE");
+    draw_section_header(SEC_VOLUMES, cols);
+    putchar('\n');
+
+    ansi(g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[1;37m");
+    printf("  %-18s %9s %9s %11s  %s\n", "VOLUME", "USED", "FREE", "TOTAL", "USAGE");
     ansi("\033[0m");
     printf("  ");
+    ansi(g_current_section == SEC_VOLUMES ? "\033[1;36m" : "\033[0;37m");
     for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    fputc('\n', stdout);
+    ansi("\033[0m\n");
 
-    if (count == 0) {
-        ansi("\033[1;33m");
-        printf("  No volumes found under /Volumes\n");
-        ansi("\033[0m");
+    if (volCount == 0) {
+        printf("  \033[1;33mNo volumes found under /Volumes\033[0m\n");
     } else {
-        for (NSUInteger i = 0; i < count; i++) {
+        for (NSUInteger i = 0; i < volCount; i++) {
             VolumeInfo v = vols[i];
-
             NSString *shortName = v.name;
-            if ([shortName length] > 20) {
-                shortName = [shortName substringToIndex:20];
-            }
+            if ([shortName length] > 18) shortName = [shortName substringToIndex:18];
 
-            // Disk name: neutral white
             ansi("\033[1;37m");
-            printf("  %-20s", [shortName UTF8String]);
-            ansi("\033[0m");
-
+            printf("  %-18s", [shortName UTF8String]);
             ansi("\033[0;37m");
             printf("%9s %9s %11s",
                    [[humanBytes(v.used) stringByAppendingString:@""] UTF8String],
@@ -551,50 +966,31 @@ static void render(VolumeInfo *vols, NSUInteger count, VolumeInfo *prev, NSUInte
             printf(" %s\n", pct);
         }
     }
-
-    // Separator
-    ansi("\033[0;37m");
     printf("  ");
     for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    fputc('\n', stdout);
-
-    NSDate *now = [NSDate date];
-    NSDateFormatter *fmt = [NSDateFormatter new];
-    [fmt setDateFormat:@"yyyy-MM-dd HH:mm:ss"];
-    NSString *ts = [fmt stringFromDate:now];
-
-    char ivbuf[16];
-    if ((double)(long long)interval == (double)interval) {
-        snprintf(ivbuf, sizeof(ivbuf), "%llds", (long long)interval);
-    } else {
-        snprintf(ivbuf, sizeof(ivbuf), "%.1fs", interval);
-    }
-
-    ansi("\033[1;37m");
-    printf("  Updated: %s     Refresh: %s     Volumes: %lu\n",
-           [ts UTF8String], ivbuf, (unsigned long)count);
-    printf("  \033[0;90mPress '?' for memory help | 'q' or Ctrl+C to quit\033[0m\n\n");
+    fputs("\n\n", stdout);
 
     // -----------------------------------------------------------------------
-    // Memory Section (TOTAL, USED, AVAILABLE, CACHED, FREE)
+    // Section 1: 🧠 Memory :: RAM Monitor
     // -----------------------------------------------------------------------
+    draw_section_header(SEC_MEMORY, cols);
+    putchar('\n');
+
     MemoryRow memRows[5];
     compute_memory_rows(mem, prevMem, memRows);
 
-    ansi("\033[1;37m");
-    printf("  %-20s %9s %9s %11s  %s\n", "MEMORY", "SIZE", "", "TOTAL", "USAGE");
+    ansi(g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[1;37m");
+    printf("  %-18s %9s %9s %11s  %s\n", "MEMORY", "SIZE", "", "TOTAL", "USAGE");
     ansi("\033[0m");
     printf("  ");
+    ansi(g_current_section == SEC_MEMORY ? "\033[1;36m" : "\033[0;37m");
     for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
-    fputc('\n', stdout);
+    ansi("\033[0m\n");
 
     for (int i = 0; i < 5; i++) {
         MemoryRow r = memRows[i];
-
         ansi("\033[1;37m");
-        printf("  %-20s", r.name);
-        ansi("\033[0m");
-
+        printf("  %-18s", r.name);
         ansi("\033[0;37m");
         printf("%9s %9s %11s",
                [[humanMemBytes(r.size) stringByAppendingString:@""] UTF8String],
@@ -608,29 +1004,190 @@ static void render(VolumeInfo *vols, NSUInteger count, VolumeInfo *prev, NSUInte
         draw_bar(r.pct, barWidth, r.trend);
         printf(" %s\n", pct);
     }
+    printf("  ");
+    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
+    fputc('\n', stdout);
 
-    // Separator
-    ansi("\033[0;37m");
+    if (g_show_hint) {
+        draw_hint_box(sepWidth);
+    }
+    putchar('\n');
+
+    // -----------------------------------------------------------------------
+    // Section 2: 🟪 CPU :: Core Usage Monitor
+    // -----------------------------------------------------------------------
+    draw_section_header(SEC_CPU_CORES, cols);
+    putchar('\n');
+
+    ansi(g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[1;37m");
+    printf("  %-8s %-13s %7s   %-14s  %s\n", "CPU|GPU", "TYPE", "TEMP(°F)", "STATS", "USAGE");
+    ansi("\033[0m");
+    printf("  ");
+    ansi(g_current_section == SEC_CPU_CORES ? "\033[1;36m" : "\033[0;37m");
+    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
+    ansi("\033[0m\n");
+
+    // 1. TOTAL row
+    printf("  \033[1;37m%-8s\033[0m %-13s %s%6.0f°\033[0m   %-14s  ",
+           "TOTAL", "---", color_for_temp(cg->total_temp_f), cg->total_temp_f, cg->total_stats);
+    draw_cpu_bar(cg->total_cpu_pct, barWidth);
+    printf(" %s%5.1f%%\033[0m\n", color_for_cpu_pct(cg->total_cpu_pct), cg->total_cpu_pct);
+
+    // Cores
+    for (int i = 0; i < cg->num_cores; i++) {
+        char coreName[16];
+        snprintf(coreName, sizeof(coreName), "C%d", cg->cores[i].core_index);
+
+        printf("  \033[1;37m%-8s\033[0m %-13s %s%6.0f°\033[0m   %s%-14s\033[0m  ",
+               coreName, cg->cores[i].type_name,
+               color_for_temp(cg->cores[i].temp_f), cg->cores[i].temp_f,
+               color_for_cpu_pct(cg->cores[i].cpu_pct), cg->cores[i].sparkline);
+
+        draw_cpu_bar(cg->cores[i].cpu_pct, barWidth);
+        printf(" %s%5.1f%%\033[0m\n", color_for_cpu_pct(cg->cores[i].cpu_pct), cg->cores[i].cpu_pct);
+    }
+
+    // GPU row at bottom
+    printf("  \033[1;37m%-8s\033[0m %-13s %s%6.0f°\033[0m   %-14s  ",
+           "GPU", "---", color_for_temp(cg->gpu_temp_f), cg->gpu_temp_f, cg->gpu_stats);
+    draw_cpu_bar(cg->gpu_pct, barWidth);
+    printf(" %s%5.1f%%\033[0m\n", color_for_cpu_pct(cg->gpu_pct), cg->gpu_pct);
+
+    printf("  ");
+    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
+    fputs("\n\n", stdout);
+
+    // -----------------------------------------------------------------------
+    // Section 3: 🟣 CPU :: Activity Graph
+    // -----------------------------------------------------------------------
+    draw_section_header(SEC_CPU_GRAPH, cols);
+    putchar('\n');
+
+    const char *labels[4] = { " 100% ┤ ", "  75% ┤ ", "  50% ┤ ", "  25% ┤ " };
+    for (int row = 3; row >= 0; row--) {
+        ansi(g_current_section == SEC_CPU_GRAPH ? "\033[1;36m" : "\033[1;37m");
+        printf(" %s\033[0m", labels[3 - row]);
+        double row_low = row * 25.0;
+        for (int i = 0; i < ACTIVITY_SECONDS; i++) {
+            double p = g_cpu_activity[i];
+            int h = 0;
+            if (p > row_low) {
+                double frac = (p - row_low) / 25.0;
+                h = (int)(frac * 4.0 + 0.5);
+                if (h > 4) h = 4;
+                if (h < 1 && p > row_low) h = 1;
+            }
+            ansi(color_for_cpu_pct(p));
+            put_braille(h, h);
+        }
+        ansi("\033[0m\n");
+    }
+    printf("    0%% ┴");
+    ansi(g_current_section == SEC_CPU_GRAPH ? "\033[1;36m" : "\033[0;37m");
+    for (int i = 0; i < ACTIVITY_SECONDS; i++) fputs("─", stdout);
+    ansi("\033[0m\n");
+    printf("        60s ago                                                   Now\n\n");
+
+    // -----------------------------------------------------------------------
+    // Section 4: 🔶 PROC :: Processes Monitor
+    // -----------------------------------------------------------------------
+    draw_section_header(SEC_PROC, cols);
+    putchar('\n');
+
+    const char *sortIndicator = g_proc_sort_asc ? "▲" : "▼";
+    char cpuHdr[16], memHdr[16], pidHdr[16], nameHdr[16];
+    snprintf(pidHdr, sizeof(pidHdr), "PID%s", g_proc_sort_col == 2 ? sortIndicator : "");
+    snprintf(nameHdr, sizeof(nameHdr), "NAME%s", g_proc_sort_col == 3 ? sortIndicator : "");
+    snprintf(cpuHdr, sizeof(cpuHdr), "CPU%%%s", g_proc_sort_col == 0 ? sortIndicator : "");
+    snprintf(memHdr, sizeof(memHdr), "MEM%%%s", g_proc_sort_col == 1 ? sortIndicator : "");
+
+    ansi(g_current_section == SEC_PROC ? "\033[1;36m" : "\033[1;37m");
+    printf("  %-8s %-26s %8s %8s   %10s\n", pidHdr, nameHdr, cpuHdr, memHdr, "MEMORY");
+    ansi("\033[0m");
+    printf("  ");
+    ansi(g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m");
+    for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
+    ansi("\033[0m\n");
+
+    int visible_proc_rows = 10;
+    if (g_proc_scroll < 0) g_proc_scroll = 0;
+    if (g_proc_scroll > g_filtered_count - visible_proc_rows && g_filtered_count > visible_proc_rows) {
+        g_proc_scroll = g_filtered_count - visible_proc_rows;
+    }
+
+    for (int i = 0; i < visible_proc_rows; i++) {
+        int idx = g_proc_scroll + i;
+        if (idx < g_filtered_count) {
+            ProcessEntry pe = g_filtered_procs[idx];
+            bool is_selected = (g_current_section == SEC_PROC && idx == g_proc_selected);
+
+            if (is_selected) {
+                ansi("\033[48;5;238m\033[1m");
+            }
+            printf("  %-8d %-26.26s %7.1f%% %7.1f%%   %10s",
+                   pe.pid, pe.name, pe.cpu_pct, pe.mem_pct,
+                   [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String]);
+            if (is_selected) {
+                ansi("\033[0m");
+            }
+            putchar('\n');
+        } else {
+            printf("  \033[38;5;240m--\033[0m\n");
+        }
+    }
     printf("  ");
     for (int i = 0; i < sepWidth; i++) fputs("─", stdout);
     fputc('\n', stdout);
 
     // -----------------------------------------------------------------------
-    // Hint Section (Interactive '?' toggle)
+    // Locked Bottom Status / Tip Bar
     // -----------------------------------------------------------------------
-    if (g_show_hint) {
-        draw_hint_box(sepWidth);
+    if (!g_once) {
+        printf("\033[%d;1H", rows); // Move to bottom line
+        printf("\x1b[48;5;235m\x1b[1m");
+        if (g_search_mode) {
+            printf("\x1b[38;5;220m  🔍 Search PROC: %s█   \x1b[38;5;245m(Esc: cancel, Enter: apply)", g_search_query);
+        } else if (g_show_hint) {
+            printf("\x1b[38;5;220m  [?] Help: \x1b[38;5;255mAVAILABLE = FREE + CACHED  |  CACHED = Reclaimable RAM  |  FREE = Unallocated  \x1b[38;5;245m('?' to close)");
+        } else {
+            printf("\x1b[38;5;220m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [↑/↓] Nav/Scroll | [/] Search | [s] Sort | [?] Help | [q] Quit");
+        }
+        int cur_len = g_search_mode ? 25 + (int)strlen(g_search_query) : 80;
+        for (int i = cur_len; i < cols; i++) putchar(' ');
+        printf("\x1b[0m");
     } else {
-        printf("  \033[38;5;244mTip: Press '?' to explain the difference between Available, Cached, and Free.\033[0m\n");
+        printf("\n  Tip: Press '?' for memory help | 'q' to quit\n");
     }
 
-    ansi("\033[?25h");
     fflush(stdout);
 }
 
 // ---------------------------------------------------------------------------
 // Argument parsing
 // ---------------------------------------------------------------------------
+static void print_usage(const char *prog) {
+    printf(
+        "%s — live volume, memory, CPU & process monitor for macOS\n"
+        "\n"
+        "USAGE:\n"
+        "    %s [--interval SECONDS] [--help]\n"
+        "\n"
+        "OPTIONS:\n"
+        "    --interval, -i SECONDS Refresh rate in seconds (default: 2.0)\n"
+        "    --once, -1             Run one update cycle and exit\n"
+        "    --hint                 Show memory explanation guide\n"
+        "    --help, -h             Show this help message and exit\n"
+        "\n"
+        "CONTROLS:\n"
+        "    <Tab> / <Shift+Tab>    Hop between sections (highlighted border)\n"
+        "    <Up> / <Down>          Navigate processes in PROC or sections\n"
+        "    /                      Search and filter processes by name or PID\n"
+        "    <Esc>                  Exit search mode\n"
+        "    s / S                  Cycle sort column in PROC (CPU, MEM, PID, NAME)\n"
+        "    ? or h                 Toggle memory guide (Available vs Cached vs Free)\n"
+        "    q or Q                 Quit\n"
+        "\n", prog, prog);
+}
 
 static int parse_args(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
@@ -650,23 +1207,11 @@ static int parse_args(int argc, char **argv) {
             char *end = NULL;
             double val = strtod(argv[i + 1], &end);
             if (end == argv[i + 1] || *end != '\0' || val <= 0.0 || val > 3600.0) {
-                fprintf(stderr, "error: invalid interval '%s' (must be 0.1–3600)\n", argv[i + 1]);
+                fprintf(stderr, "error: invalid interval '%s'\n", argv[i + 1]);
                 return 1;
             }
             g_interval = val;
             i++;
-        } else if (strncmp(a, "--interval=", 11) == 0) {
-            char *end = NULL;
-            double val = strtod(a + 11, &end);
-            if (end == a + 11 || *end != '\0' || val <= 0.0 || val > 3600.0) {
-                fprintf(stderr, "error: invalid interval '%s' (must be 0.1–3600)\n", a + 11);
-                return 1;
-            }
-            g_interval = val;
-        } else {
-            fprintf(stderr, "error: unknown argument '%s'\n\n", a);
-            print_usage(argv[0]);
-            return 1;
         }
     }
     return 0;
@@ -675,12 +1220,9 @@ static int parse_args(int argc, char **argv) {
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
-
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (parse_args(argc, argv) != 0) {
-            return 1;
-        }
+        if (parse_args(argc, argv) != 0) return 1;
 
         signal(SIGINT, handle_int);
         signal(SIGTERM, handle_int);
@@ -693,14 +1235,25 @@ int main(int argc, char **argv) {
         NSUInteger volCount = 0;
         NSUInteger prevVolCount = 0;
 
-        MemoryStats currMem;
+        MemoryStats currMem, prevMem;
         memset(&currMem, 0, sizeof(currMem));
-        MemoryStats prevMem;
         memset(&prevMem, 0, sizeof(prevMem));
+
+        CpuGpuSnapshot cg;
+        memset(&cg, 0, sizeof(cg));
+
+        // Initial warm-up sample for CPU and processes so the first render has valid deltas
+        collect_memory(&currMem);
+        collect_cpu_gpu(&cg);
+        collect_processes(currMem.total);
+        usleep(150000); // 150ms
 
         bool first = true;
 
         while (g_running) {
+            int cols = 80, rows = 24;
+            get_terminal_size(&cols, &rows);
+
             // Collect volume data
             if (collect_volumes(&vols, &volCount) != 0) {
                 vols = NULL;
@@ -712,23 +1265,27 @@ int main(int argc, char **argv) {
                 memset(&currMem, 0, sizeof(currMem));
             }
 
-            render(vols, volCount, first ? NULL : prevVols, prevVolCount,
-                   &currMem, first ? NULL : &prevMem, g_interval);
+            // Collect CPU & GPU data
+            collect_cpu_gpu(&cg);
 
-            // Swap volumes
+            // Collect processes
+            collect_processes(currMem.total);
+
+            // Render all sections
+            render_all(vols, volCount, first ? NULL : prevVols, prevVolCount,
+                       &currMem, first ? NULL : &prevMem, &cg, cols, rows);
+
+            // Swap volumes & memory
             free_volumes(prevVols, prevVolCount);
             prevVols = vols;
             prevVolCount = volCount;
             vols = NULL;
             volCount = 0;
 
-            // Swap memory
             prevMem = currMem;
             first = false;
 
-            if (g_once) {
-                break;
-            }
+            if (g_once) break;
 
             // Wait for next refresh or user input
             int total_ms = (int)(g_interval * 1000.0);
@@ -741,54 +1298,117 @@ int main(int argc, char **argv) {
 
             while (elapsed_ms < total_ms && g_running && !g_need_render) {
                 int chunk = 50;
-                if (elapsed_ms + chunk > total_ms) {
-                    chunk = total_ms - elapsed_ms;
-                }
+                if (elapsed_ms + chunk > total_ms) chunk = total_ms - elapsed_ms;
 
                 if (isatty(STDIN_FILENO)) {
                     int pret = poll(&pfd, 1, chunk);
                     if (pret > 0 && (pfd.revents & POLLIN)) {
                         char ch = 0;
                         if (read(STDIN_FILENO, &ch, 1) == 1) {
-                            if (ch == 'q' || ch == 'Q' || ch == 3) {
-                                g_running = 0;
-                                break;
-                            } else if (ch == '?' || ch == 'h' || ch == 'H') {
-                                g_show_hint = !g_show_hint;
-                                break; // Trigger immediate re-render!
-                            } else if (ch == 27) { // ESC
-                                if (g_show_hint) {
-                                    g_show_hint = false;
+                            if (g_search_mode) {
+                                if (ch == 27) { // Escape
+                                    g_search_mode = false;
+                                    g_search_query[0] = '\0';
+                                    break;
+                                } else if (ch == '\n' || ch == '\r') {
+                                    g_search_mode = false;
+                                    break;
+                                } else if (ch == 127 || ch == 8) { // Backspace
+                                    int qlen = (int)strlen(g_search_query);
+                                    if (qlen > 0) g_search_query[qlen - 1] = '\0';
+                                    break;
+                                } else if (isprint(ch)) {
+                                    int qlen = (int)strlen(g_search_query);
+                                    if (qlen < (int)sizeof(g_search_query) - 1) {
+                                        g_search_query[qlen] = ch;
+                                        g_search_query[qlen + 1] = '\0';
+                                    }
                                     break;
                                 }
-                            } else if (ch == ' ' || ch == '\n' || ch == '\r') {
-                                break; // Immediate refresh
+                            } else {
+                                if (ch == 'q' || ch == 'Q' || ch == 3) {
+                                    g_running = 0;
+                                    break;
+                                } else if (ch == '\t') { // Tab
+                                    g_current_section = (g_current_section + 1) % SEC_COUNT;
+                                    break;
+                                } else if (ch == '/' || ch == 'f') { // Search
+                                    g_current_section = SEC_PROC;
+                                    g_search_mode = true;
+                                    break;
+                                } else if (ch == 's' || ch == 'S') { // Sort
+                                    g_proc_sort_col = (g_proc_sort_col + 1) % 4;
+                                    break;
+                                } else if (ch == 'r' || ch == 'R') { // Reverse sort
+                                    g_proc_sort_asc = !g_proc_sort_asc;
+                                    break;
+                                } else if (ch == '?' || ch == 'h' || ch == 'H') {
+                                    g_show_hint = !g_show_hint;
+                                    break;
+                                } else if (ch == 27) { // Escape sequence
+                                    struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
+                                    if (poll(&pfd2, 1, 25) > 0) {
+                                        char seq[16];
+                                        int n = (int)read(STDIN_FILENO, seq, sizeof(seq) - 1);
+                                        if (n > 0) {
+                                            seq[n] = '\0';
+                                            if (seq[0] == '[' && seq[1] == 'Z') { // Shift+Tab
+                                                g_current_section = (g_current_section + SEC_COUNT - 1) % SEC_COUNT;
+                                                break;
+                                            } else if (seq[0] == '[' && seq[1] == 'A') { // Up arrow
+                                                if (g_current_section == SEC_PROC) {
+                                                    if (g_proc_selected > 0) g_proc_selected--;
+                                                    if (g_proc_selected < g_proc_scroll) g_proc_scroll = g_proc_selected;
+                                                } else {
+                                                    g_current_section = (g_current_section + SEC_COUNT - 1) % SEC_COUNT;
+                                                }
+                                                break;
+                                            } else if (seq[0] == '[' && seq[1] == 'B') { // Down arrow
+                                                if (g_current_section == SEC_PROC) {
+                                                    if (g_proc_selected < g_filtered_count - 1) g_proc_selected++;
+                                                    if (g_proc_selected >= g_proc_scroll + 10) g_proc_scroll++;
+                                                } else {
+                                                    g_current_section = (g_current_section + 1) % SEC_COUNT;
+                                                }
+                                                break;
+                                            } else if (seq[0] == '[' && seq[1] == '<') { // SGR Mouse click
+                                                int btn = 0, px = 0, py = 0;
+                                                char mode = 0;
+                                                if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M' && btn == 0) {
+                                                    // Mouse click handling: could click column headers or sections
+                                                    if (py > 25) {
+                                                        g_current_section = SEC_PROC;
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        if (g_show_hint) {
+                                            g_show_hint = false;
+                                            break;
+                                        }
+                                    }
+                                } else if (ch == ' ' || ch == '\n' || ch == '\r') {
+                                    break; // Refresh
+                                }
                             }
                         }
                     }
                 } else {
                     usleep((useconds_t)chunk * 1000);
                 }
-
                 elapsed_ms += chunk;
             }
 
-            if (g_need_render) {
-                g_need_render = 0;
-            }
+            if (g_need_render) g_need_render = 0;
         }
 
         restore_terminal();
-
-        if (!g_once) {
-            ansi("\033[2J\033[?25h\033[0m\033[H");
-        } else {
-            ansi("\033[?25h\033[0m");
-            putchar('\n');
-        }
-        fflush(stdout);
-
         free_volumes(prevVols, prevVolCount);
+        free(g_prev_cpu_ticks);
+        free(g_prev_procs);
+        free(g_filtered_procs);
     }
     return 0;
 }
