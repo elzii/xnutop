@@ -1,3 +1,4 @@
 xnumemtop
 *.o
 .DS_Store
+xnutop-v*
