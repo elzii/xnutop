@@ -1,8 +1,8 @@
-# Makefile for xnumemtop — live volume and memory usage monitor
+# Makefile for xnumemtop — live volume, memory, CPU and process monitor
 
 CC      ?= clang
 CFLAGS  ?= -std=c99 -Wall -Wextra -O2
-LDLIBS  := -framework Foundation -framework CoreServices
+LDLIBS  := -framework Foundation -framework CoreServices -framework IOKit -framework CoreFoundation
 TARGET  := xnumemtop
 SRC     := main.m
 
