@@ -2,3 +2,5 @@ xnumemtop
 *.o
 .DS_Store
 xnutop-v*
+__scripts__
+__docs__

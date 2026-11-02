@@ -19,6 +19,7 @@
    - [Turn 7: Adding Bluetooth Nearby Devices & Reorganizing Panes](#turn-7-adding-bluetooth-nearby-devices-&-reorganizing-panes)
    - [Turn 8: Interface Switching, Polling Decoupling & Visual Polish](#turn-8-interface-switching-polling-decoupling-&-visual-polish)
    - [Turn 9: Pane Restoration, Extended Lists & Final Alignment Polish](#turn-9-pane-restoration-extended-lists-&-final-alignment-polish)
+   - [Turn 10: Core Ordering Correction, Alphabetical Active IFs, Bluetooth Status Clean-up & Centered Modal Help](#turn-10-core-ordering-correction-alphabetical-active-ifs-bluetooth-status-clean-up-&-centered-modal-help)
 4. [Key Milestones & Verification Gallery](#key-milestones--verification-gallery)
 5. [Maintenance & Update Protocol](#maintenance--update-protocol)
 
@@ -34,6 +35,7 @@
 - **Network Engine (`netmon.c`):** Asynchronous packet and socket poller inspecting BSD routing sockets, per-process socket tables via `proc_pidinfo(PROC_PIDLISTFDS)`, and per-interface traffic statistics.
 - **Bluetooth Scanner (`bluetooth.m`):** Background `IOBluetoothDeviceInquiry` scanner detecting paired and nearby BLE/Classic devices, RSSI signal levels, device types, and MAC addresses.
 - **Decoupled Event Loop:** Background worker threads collect telemetry without stalling the main UI thread. User interaction (`poll()`) is instantaneous with 0ms latency.
+- **Translucent Centered Help Modal:** Full-screen centered popup overlay for '?' displaying memory breakdown and complete keyboard reference while dimming background telemetry.
 
 ---
 
@@ -322,8 +324,8 @@ You can embed these images in an artifact if you need the USER to review them.
 
 ### Turn 9: Pane Restoration, Extended Lists & Final Alignment Polish
 - **Timestamp:** `2026-11-02T04:26:14Z`
-- **Files Modified:** `bluetooth.m, build_transcript.py, main.m, netmon.c`
-- **Tool Operations:** 104 tool executions
+- **Files Modified:** `AGENTS.md, bluetooth.m, build_transcript.py, main.m, netmon.c`
+- **Tool Operations:** 113 tool executions
 
 #### User Request
 ```text
@@ -352,9 +354,43 @@ You can embed these images in an artifact if you need the USER to review them.
 
 ---
 
+### Turn 10: Core Ordering Correction, Alphabetical Active IFs, Bluetooth Status Clean-up & Centered Modal Help
+- **Timestamp:** `2026-11-02T04:50:16Z`
+- **Files Modified:** `bluetooth.m, build_transcript.py, main.m, netmon.c`
+- **Tool Operations:** 69 tool executions
+
+#### User Request
+```text
+Fix: Cores C0 to C3 are EFFICIENCY, the rest are PERFORMANCE. You have it backward. Also, the interfaces should be in alphabetical order, by UP order (active, not UNKNOWN if you ran `ip 
+
+In the BLUETOOTH section, the STATUS column value overflows into the signal. Remove the '● Online'. CONNECTED in green is enough.
+
+The 'Help' when pressing ? section is: (1) has misaligned borders and (2) should be a popup over the whole screen, centered, dimming what is behind it. Not where it is located
+
+<ADDITIONAL_METADATA>
+The current local time is: 2026-11-01T20:50:16-08:00.
+
+The user has uploaded 3 image(s):
+- /Users/azizzo/.gemini/antigravity-cli/brain/e885b985-a457-4633-86cf-57ef143f3374/.user_uploaded/uploaded_media_0_1793595016070.jpg
+- /Users/azizzo/.gemini/antigravity-cli/brain/e885b985-a457-4633-86cf-57ef143f3374/.user_uploaded/uploaded_media_1_1793595016070.jpg
+- /Users/azizzo/.gemini/antigravity-cli/brain/e885b985-a457-4633-86cf-57ef143f3374/.user_uploaded/uploaded_media_2_1793595016070.png
+You can embed these images in an artifact if you need the USER to review them.
+</ADDITIONAL_METADATA>
+```
+
+#### Key Deliverables & Technical Changes
+- Corrected CPU core type classification on Apple Silicon: C0 to C3 are EFFICIENCY cores; C4 to C11 are PERFORMANCE cores.
+- Filtered network interfaces strictly by UP & ACTIVE media status using `SIOCGIFMEDIA` (excluding inactive/disconnected interfaces); sorted interfaces alphabetically with default selection set to `en0`.
+- Cleaned up Bluetooth STATUS column: removed redundant '● Online' indicator; displays clean `CONNECTED` in green with expanded column width (`stat_w = 11`) preventing any overflow into signal meter.
+- Replaced inline hint box with a full-screen centered modal popup overlay for Help ('?'): perfectly aligned Unicode rounded borders, comprehensive memory breakdown & keybindings reference, translucent dark background dimming behind modal, and instant dismissal on '?', Esc, or click.
+
+---
+
 ## Key Milestones & Verification Gallery
 - **Full Screen Verified Artifacts:**
   - `xnutop_fullscreen4.png`: Comprehensive validation screenshot confirming dual-pane balance, zero MAC address wrapping, right-aligned PROC statistics, sorting carets, and live Bluetooth device discovery.
+  - `xnutop_help_modal.png`: Validation screenshot of the centered translucent Help modal overlay with dimmed background telemetry.
+  - `xnutop_cycle.png`: Validation screenshot confirming C0–C3 EFFICIENCY / C4–C11 PERFORMANCE ordering, `[en0]` default interface, and clean Bluetooth `CONNECTED` status.
 
 ---
 
