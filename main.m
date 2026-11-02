@@ -1661,7 +1661,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         if (g_show_hint) {
             printf("\x1b[1;36m  💡 Help Active: \x1b[38;5;255mPress \x1b[1;33m'?'\x1b[38;5;255m, \x1b[1;33m[Esc]\x1b[38;5;255m, or click anywhere to close help overlay");
         } else {
-            printf("\x1b[1;37m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [←/→] IF/Panes | [↑/↓] Select | [s] Sort | [r] Rev Sort | [Enter] Sockets | [?] Help | [q] Quit");
+            printf("\x1b[1;37m  \x1b[2mTip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [←/→] IF/Panes | [↑/↓] Select | [s] Sort | [r] Rev Sort | [Enter] Sockets | [?] Help | [q] Quit\x1b[0m");
         }
         fputs("\x1b[K\x1b[0m", stdout);
         fflush(stdout);
