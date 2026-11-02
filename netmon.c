@@ -940,7 +940,7 @@ int netmon_render_chart_lines(char lines[7][1024], int width) {
 
     const int BOX_INNER_W = 26;
     const int BOX_TOTAL_W = BOX_INNER_W + 4; // 30
-    int graph_w = width - (BOX_TOTAL_W + 4);
+    int graph_w = width - (BOX_TOTAL_W + 5);
     if (graph_w < 10) graph_w = 10;
 
     double curr_rx = netmon_get_curr_rx();
