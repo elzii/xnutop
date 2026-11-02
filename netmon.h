@@ -68,6 +68,11 @@ bool netmon_is_lifetime_totals(void);
 NetSortColumn netmon_get_sort_col(void);
 bool netmon_get_sort_desc(void);
 
+/* Interface Selection */
+void netmon_next_interface(void);
+void netmon_prev_interface(void);
+const char *netmon_get_current_ifname(void);
+
 /* Current Rates & Totals */
 double   netmon_get_curr_rx(void);
 double   netmon_get_curr_tx(void);

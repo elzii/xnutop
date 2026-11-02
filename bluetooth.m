@@ -1,0 +1,502 @@
+#import "bluetooth.h"
+#import "netmon.h"
+
+#import <Foundation/Foundation.h>
+#import <IOBluetooth/IOBluetooth.h>
+#import <pthread.h>
+#import <sys/time.h>
+#import <string.h>
+#import <strings.h>
+#import <stdlib.h>
+#import <stdio.h>
+#import <fcntl.h>
+#import <unistd.h>
+
+#define CLR_RESET       "\033[0m"
+#define CLR_BORDER      "\033[38;5;240m"
+#define CLR_BOLD_WHITE  "\033[1;37m"
+#define CLR_DIM_WHITE   "\033[0;37m"
+#define CLR_GREEN       "\033[1;32m"
+#define CLR_YELLOW      "\033[1;33m"
+#define CLR_RED         "\033[1;91m"
+#define CLR_CYAN        "\033[1;36m"
+#define CLR_SEL_BG      "\033[48;5;238m\033[1m"
+
+static pthread_mutex_t g_bt_mutex = PTHREAD_MUTEX_INITIALIZER;
+static BtDeviceRecord g_devices[MAX_BT_DEVICES];
+static int g_device_count = 0;
+static int g_selected_index = 0;
+static BtSortColumn g_sort_by = BT_SORT_STATUS;
+static bool g_sort_descending = true;
+static bool g_powered_on = true;
+
+static pthread_t g_worker_thread;
+static volatile bool g_worker_running = false;
+
+@interface BtScannerDelegate : NSObject <IOBluetoothDeviceInquiryDelegate>
+@end
+
+static BtScannerDelegate *g_scanner_del = nil;
+static IOBluetoothDeviceInquiry *g_inquiry = nil;
+
+static double get_now_sec(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
+}
+
+static const char *classify_device_type(IOBluetoothDevice *dev) {
+    NSString *name = [dev nameOrAddress];
+    if (!name) name = @"";
+    if ([name rangeOfString:@"Keyboard" options:NSCaseInsensitiveSearch].location != NSNotFound) return "KEYBOARD";
+    if ([name rangeOfString:@"Trackpad" options:NSCaseInsensitiveSearch].location != NSNotFound) return "TRACKPAD";
+    if ([name rangeOfString:@"Mouse" options:NSCaseInsensitiveSearch].location != NSNotFound) return "MOUSE";
+    if ([name rangeOfString:@"Pods" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [name rangeOfString:@"Head" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [name rangeOfString:@"Audio" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [name rangeOfString:@"Speaker" options:NSCaseInsensitiveSearch].location != NSNotFound) return "AUDIO";
+    if ([name rangeOfString:@"Watch" options:NSCaseInsensitiveSearch].location != NSNotFound) return "WATCH";
+    if ([name rangeOfString:@"Phone" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [name rangeOfString:@"iPhone" options:NSCaseInsensitiveSearch].location != NSNotFound) return "PHONE";
+    if ([name rangeOfString:@"TV" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [name rangeOfString:@"Display" options:NSCaseInsensitiveSearch].location != NSNotFound) return "DISPLAY";
+    if ([name rangeOfString:@"Controller" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [name rangeOfString:@"DUALSHOCK" options:NSCaseInsensitiveSearch].location != NSNotFound) return "GAMEPAD";
+
+    unsigned int cod = [dev classOfDevice];
+    unsigned int major = (cod >> 8) & 0x1F;
+    unsigned int minor = (cod >> 2) & 0x3F;
+
+    if (major == 1) return "COMPUTER";
+    if (major == 2) return "PHONE";
+    if (major == 4) return "AUDIO";
+    if (major == 5) {
+        if (minor & 0x10) return "KEYBOARD";
+        if (minor & 0x20) return "POINTER";
+        return "PERIPHERAL";
+    }
+    if (major == 7) return "WEARABLE";
+    return "DEVICE";
+}
+
+static BtDeviceRecord *find_or_create_device(const char *addr_str) {
+    for (int i = 0; i < g_device_count; i++) {
+        if (strcasecmp(g_devices[i].address, addr_str) == 0) {
+            return &g_devices[i];
+        }
+    }
+    if (g_device_count >= MAX_BT_DEVICES) return NULL;
+    BtDeviceRecord *rec = &g_devices[g_device_count++];
+    memset(rec, 0, sizeof(*rec));
+    snprintf(rec->address, sizeof(rec->address), "%s", addr_str);
+    return rec;
+}
+
+static int compare_bt_devices(const void *a, const void *b) {
+    const BtDeviceRecord *da = (const BtDeviceRecord *)a;
+    const BtDeviceRecord *db = (const BtDeviceRecord *)b;
+    int res = 0;
+
+    switch (g_sort_by) {
+        case BT_SORT_STATUS: {
+            int score_a = da->connected ? 3 : (da->in_range ? 2 : 1);
+            int score_b = db->connected ? 3 : (db->in_range ? 2 : 1);
+            if (score_a != score_b) res = score_a - score_b;
+            else res = da->rssi - db->rssi;
+            break;
+        }
+        case BT_SORT_NAME:
+            res = strcasecmp(da->name, db->name);
+            break;
+        case BT_SORT_TYPE:
+            res = strcasecmp(da->type, db->type);
+            break;
+        case BT_SORT_RSSI:
+            res = da->rssi - db->rssi;
+            break;
+        case BT_SORT_ADDR:
+            res = strcasecmp(da->address, db->address);
+            break;
+        default:
+            break;
+    }
+    return g_sort_descending ? -res : res;
+}
+
+@implementation BtScannerDelegate
+- (void)deviceInquiryDeviceFound:(IOBluetoothDeviceInquiry *)sender device:(IOBluetoothDevice *)device {
+    (void)sender;
+    if (!device) return;
+    pthread_mutex_lock(&g_bt_mutex);
+
+    const char *addr = [[device addressString] UTF8String];
+    if (addr) {
+        BtDeviceRecord *rec = find_or_create_device(addr);
+        if (rec) {
+            NSString *dname = [device nameOrAddress];
+            if (dname && [dname length] > 0) {
+                snprintf(rec->name, sizeof(rec->name), "%s", [dname UTF8String]);
+            }
+            snprintf(rec->type, sizeof(rec->type), "%s", classify_device_type(device));
+            rec->connected = [device isConnected];
+            int r = (int)[device RSSI];
+            if (r != 0) rec->rssi = r;
+            rec->in_range = true;
+            rec->last_seen = get_now_sec();
+        }
+    }
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+- (void)deviceInquiryComplete:(IOBluetoothDeviceInquiry *)sender error:(IOReturn)error aborted:(BOOL)aborted {
+    (void)sender;
+    (void)error;
+    (void)aborted;
+}
+@end
+
+static void internal_poll_paired(void) {
+    @autoreleasepool {
+        IOBluetoothHostController *hc = [IOBluetoothHostController defaultController];
+        g_powered_on = (hc && [hc powerState] == 1);
+
+        NSArray *paired = [IOBluetoothDevice pairedDevices];
+        double now = get_now_sec();
+
+        pthread_mutex_lock(&g_bt_mutex);
+        for (IOBluetoothDevice *dev in paired) {
+            const char *addr = [[dev addressString] UTF8String];
+            if (!addr) continue;
+
+            BtDeviceRecord *rec = find_or_create_device(addr);
+            if (!rec) continue;
+
+            NSString *dname = [dev nameOrAddress];
+            if (dname && [dname length] > 0) {
+                snprintf(rec->name, sizeof(rec->name), "%s", [dname UTF8String]);
+            }
+            snprintf(rec->type, sizeof(rec->type), "%s", classify_device_type(dev));
+            rec->connected = [dev isConnected];
+            int r = (int)[dev RSSI];
+            if (r != 0) rec->rssi = r;
+            if (rec->connected) {
+                rec->in_range = true;
+                rec->last_seen = now;
+            } else if (now - rec->last_seen > 12.0) {
+                rec->in_range = false;
+            }
+        }
+
+        qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+        pthread_mutex_unlock(&g_bt_mutex);
+    }
+}
+
+static void *bt_background_worker(void *arg) {
+    (void)arg;
+    @autoreleasepool {
+        int old_stderr = dup(STDERR_FILENO);
+        int dev_null = open("/dev/null", O_WRONLY);
+        if (dev_null >= 0) {
+            dup2(dev_null, STDERR_FILENO);
+            close(dev_null);
+        }
+        g_scanner_del = [[BtScannerDelegate alloc] init];
+        g_inquiry = [IOBluetoothDeviceInquiry inquiryWithDelegate:g_scanner_del];
+        [g_inquiry setSearchType:kIOBluetoothDeviceSearchClassic];
+        [g_inquiry setInquiryLength:3];
+        [g_inquiry setUpdateNewDeviceNames:YES];
+        if (old_stderr >= 0) {
+            dup2(old_stderr, STDERR_FILENO);
+            close(old_stderr);
+        }
+
+        while (g_worker_running) {
+            internal_poll_paired();
+
+            // Run an inquiry burst
+            if (g_powered_on) {
+                [g_inquiry start];
+                // Run loop for 3.5 seconds to gather inquiry events
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3.5, false);
+                [g_inquiry stop];
+            } else {
+                usleep(2000000); // 2s
+            }
+
+            // Sleep 2 seconds before next inquiry cycle
+            for (int i = 0; i < 20 && g_worker_running; i++) {
+                usleep(100000);
+            }
+        }
+    }
+    return NULL;
+}
+
+void bluetooth_init(void) {
+    pthread_mutex_lock(&g_bt_mutex);
+    memset(g_devices, 0, sizeof(g_devices));
+    g_device_count = 0;
+    g_selected_index = 0;
+    g_sort_by = BT_SORT_STATUS;
+    g_sort_descending = true;
+    pthread_mutex_unlock(&g_bt_mutex);
+
+    internal_poll_paired();
+
+    g_worker_running = true;
+    pthread_create(&g_worker_thread, NULL, bt_background_worker, NULL);
+}
+
+void bluetooth_poll(void) {
+    internal_poll_paired();
+}
+
+void bluetooth_cleanup(void) {
+    g_worker_running = false;
+    int old_stderr = dup(STDERR_FILENO);
+    int dev_null = open("/dev/null", O_WRONLY);
+    if (dev_null >= 0) {
+        dup2(dev_null, STDERR_FILENO);
+        close(dev_null);
+    }
+    if (g_inquiry) {
+        [g_inquiry stop];
+        g_inquiry = nil;
+    }
+    pthread_join(g_worker_thread, NULL);
+    if (old_stderr >= 0) {
+        dup2(old_stderr, STDERR_FILENO);
+        close(old_stderr);
+    }
+}
+
+int bluetooth_get_count(void) {
+    return g_device_count;
+}
+
+int bluetooth_get_selected_index(void) {
+    return g_selected_index;
+}
+
+bool bluetooth_is_powered_on(void) {
+    return g_powered_on;
+}
+
+void bluetooth_select_prev(void) {
+    pthread_mutex_lock(&g_bt_mutex);
+    if (g_selected_index > 0) g_selected_index--;
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+void bluetooth_select_next(void) {
+    pthread_mutex_lock(&g_bt_mutex);
+    if (g_selected_index < g_device_count - 1) g_selected_index++;
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+void bluetooth_select_index(int idx) {
+    pthread_mutex_lock(&g_bt_mutex);
+    if (idx >= 0 && idx < g_device_count) g_selected_index = idx;
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+void bluetooth_cycle_sort(void) {
+    pthread_mutex_lock(&g_bt_mutex);
+    g_sort_by = (BtSortColumn)((g_sort_by + 1) % BT_SORT_COUNT);
+    qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+void bluetooth_set_sort(BtSortColumn col) {
+    pthread_mutex_lock(&g_bt_mutex);
+    if (g_sort_by == col) {
+        g_sort_descending = !g_sort_descending;
+    } else {
+        g_sort_by = col;
+        g_sort_descending = true;
+    }
+    qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+void bluetooth_toggle_sort_dir(void) {
+    pthread_mutex_lock(&g_bt_mutex);
+    g_sort_descending = !g_sort_descending;
+    qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+BtSortColumn bluetooth_get_sort_col(void) { return g_sort_by; }
+bool bluetooth_get_sort_desc(void) { return g_sort_descending; }
+
+static const char *color_for_type(const char *t) {
+    if (strcmp(t, "KEYBOARD") == 0 || strcmp(t, "TRACKPAD") == 0 || strcmp(t, "MOUSE") == 0) return "\033[38;5;117m";
+    if (strcmp(t, "AUDIO") == 0) return "\033[38;5;141m";
+    if (strcmp(t, "WATCH") == 0 || strcmp(t, "PHONE") == 0) return "\033[38;5;215m";
+    if (strcmp(t, "DISPLAY") == 0) return "\033[38;5;75m";
+    if (strcmp(t, "GAMEPAD") == 0) return "\033[38;5;204m";
+    return "\033[38;5;248m";
+}
+
+static void format_bt_col_hdr(char *out, size_t out_len, const char *title, bool is_sorted, const char *ind, int width, bool align_right, bool is_active) {
+    char raw[64];
+    if (is_sorted) {
+        snprintf(raw, sizeof(raw), "%s%s", title, ind);
+    } else {
+        snprintf(raw, sizeof(raw), "%s", title);
+    }
+    int d_len = term_display_width(raw);
+    int pad = width - d_len;
+    if (pad < 0) pad = 0;
+
+    const char *clr = is_sorted ? (is_active ? "\033[1;36m" : "\033[1;33m") : (is_active ? "\033[1;37m" : "\033[0;37m");
+
+    int off = 0;
+    off += snprintf(out + off, out_len - off, "%s", clr);
+    if (align_right) {
+        for (int i = 0; i < pad && off < (int)out_len - 1; i++) out[off++] = ' ';
+        out[off] = '\0';
+        off += snprintf(out + off, out_len - off, "%s", raw);
+    } else {
+        off += snprintf(out + off, out_len - off, "%s", raw);
+        for (int i = 0; i < pad && off < (int)out_len - 1; i++) out[off++] = ' ';
+        out[off] = '\0';
+    }
+    off += snprintf(out + off, out_len - off, "\033[0m");
+}
+
+static void format_display_str(char *out, size_t out_len, const char *src, int target_w) {
+    char buf[256];
+    int w = 0;
+    size_t in_i = 0, out_i = 0;
+    while (src[in_i] && out_i < sizeof(buf) - 5) {
+        unsigned char c = (unsigned char)src[in_i];
+        int char_len = 1;
+        int char_w = 1;
+        if ((c & 0x80) == 0) { char_len = 1; char_w = (c < 32 ? 0 : 1); }
+        else if ((c & 0xE0) == 0xC0) { char_len = 2; char_w = 1; }
+        else if ((c & 0xF0) == 0xE0) { char_len = 3; char_w = 1; }
+        else if ((c & 0xF8) == 0xF0) { char_len = 4; char_w = 2; }
+
+        if (w + char_w > target_w) break;
+        for (int k = 0; k < char_len && src[in_i + k]; k++) {
+            buf[out_i++] = src[in_i + k];
+        }
+        in_i += char_len;
+        w += char_w;
+    }
+    while (w < target_w && out_i < sizeof(buf) - 1) {
+        buf[out_i++] = ' ';
+        w++;
+    }
+    buf[out_i] = '\0';
+    snprintf(out, out_len, "%s", buf);
+}
+
+int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scroll_offset, bool is_active) {
+    pthread_mutex_lock(&g_bt_mutex);
+
+    int line_idx = 0;
+    const char *ind = g_sort_descending ? "▼" : "▲";
+
+    // Column widths: Name(var) Type(10) Status(10) Signal(13) Address(17)
+    int type_w   = 10;
+    int stat_w   = 10;
+    int sig_w    = 13;
+    int addr_w   = 17;
+    int fixed    = 2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w;
+    int name_w   = width - fixed;
+    if (name_w < 20) name_w = 20;
+
+    char h_name[64], h_type[64], h_stat[64], h_sig[64], h_addr[64];
+    format_bt_col_hdr(h_name, sizeof(h_name), "DEVICE NAME", g_sort_by == BT_SORT_NAME, ind, name_w, false, is_active);
+    format_bt_col_hdr(h_type, sizeof(h_type), "TYPE", g_sort_by == BT_SORT_TYPE, ind, type_w, false, is_active);
+    format_bt_col_hdr(h_stat, sizeof(h_stat), "STATUS", g_sort_by == BT_SORT_STATUS, ind, stat_w, false, is_active);
+    format_bt_col_hdr(h_sig, sizeof(h_sig), "SIGNAL/RSSI", g_sort_by == BT_SORT_RSSI, ind, sig_w, false, is_active);
+    format_bt_col_hdr(h_addr, sizeof(h_addr), "ADDRESS", g_sort_by == BT_SORT_ADDR, ind, addr_w, false, is_active);
+
+    // Header row
+    snprintf(lines[line_idx++], 1024,
+             "  %s %s %s %s %s",
+             h_name, h_type, h_stat, h_sig, h_addr);
+
+    // Separator line matching left pane width
+    int sep_w = width > 82 ? width - 4 : 76;
+    char sep[512] = {0};
+    int soff = snprintf(sep, sizeof(sep), "  ");
+    for (int i = 0; i < sep_w && soff < (int)sizeof(sep) - 4; i++) {
+        soff += snprintf(sep + soff, sizeof(sep) - soff, "─");
+    }
+    snprintf(lines[line_idx++], 1024, "%s%s\033[0m", is_active ? "\033[1;36m" : "\033[0;37m", sep);
+
+    if (!g_powered_on) {
+        snprintf(lines[line_idx++], 1024, "  \033[1;33m⚠️  Bluetooth is Powered Off\033[0m");
+    } else if (g_device_count == 0) {
+        snprintf(lines[line_idx++], 1024, "  \033[38;5;245mScanning for Bluetooth devices...\033[0m");
+    } else {
+        int visible = max_lines - 3;
+        if (visible < 1) visible = 1;
+
+        for (int i = 0; i < visible; i++) {
+            int idx = scroll_offset + i;
+            if (idx < g_device_count) {
+                BtDeviceRecord *d = &g_devices[idx];
+                bool is_sel = (idx == g_selected_index && is_active);
+
+                const char *bg = is_sel ? CLR_SEL_BG : "";
+                const char *rst = is_sel ? ("\033[0m" CLR_SEL_BG) : "\033[0m";
+
+                char disp_name[128];
+                format_display_str(disp_name, sizeof(disp_name), d->name, name_w);
+
+                // Status formatting (exact 10 display columns)
+                char stat_str[64];
+                if (d->connected) {
+                    snprintf(stat_str, sizeof(stat_str), "%sCONNECTED %s", CLR_GREEN, rst);
+                } else if (d->in_range) {
+                    snprintf(stat_str, sizeof(stat_str), "%sNEARBY    %s", CLR_YELLOW, rst);
+                } else {
+                    snprintf(stat_str, sizeof(stat_str), "\033[38;5;244mPAIRED    %s", rst);
+                }
+
+                // Signal bar formatting (exact 13 display columns)
+                char sig_str[64];
+                if (d->connected) {
+                    snprintf(sig_str, sizeof(sig_str), "%s● Online     %s", CLR_GREEN, rst);
+                } else if (d->rssi < 0) {
+                    if (d->rssi >= -55) {
+                        snprintf(sig_str, sizeof(sig_str), "%s████%s \033[38;5;245m%4ddBm%s ", CLR_GREEN, rst, d->rssi, rst);
+                    } else if (d->rssi >= -70) {
+                        snprintf(sig_str, sizeof(sig_str), "%s███\033[38;5;240m░%s \033[38;5;245m%4ddBm%s ", CLR_GREEN, rst, d->rssi, rst);
+                    } else if (d->rssi >= -82) {
+                        snprintf(sig_str, sizeof(sig_str), "%s██\033[38;5;240m░░%s \033[38;5;245m%4ddBm%s ", CLR_YELLOW, rst, d->rssi, rst);
+                    } else {
+                        snprintf(sig_str, sizeof(sig_str), "%s█\033[38;5;240m░░░%s \033[38;5;245m%4ddBm%s ", CLR_RED, rst, d->rssi, rst);
+                    }
+                } else {
+                    snprintf(sig_str, sizeof(sig_str), "\033[38;5;240m░░░░  ---   %s ", rst);
+                }
+
+                // Device Name color
+                const char *name_clr = is_sel ? "\033[1;37m" : (d->connected ? "\033[1;37m" : (d->in_range ? "\033[38;5;255m" : "\033[38;5;246m"));
+
+                snprintf(lines[line_idx++], 1024,
+                         "  %s%s%s%s %s%-*s%s %s%s\033[38;5;244m%-*s\033[0m",
+                         bg,
+                         name_clr, disp_name, rst,
+                         color_for_type(d->type), type_w, d->type, rst,
+                         stat_str,
+                         sig_str,
+                         addr_w, d->address);
+            } else {
+                snprintf(lines[line_idx++], 1024, "  \033[38;5;240m--\033[0m");
+            }
+        }
+    }
+
+    snprintf(lines[line_idx++], 1024, "\033[0;37m%s\033[0m", sep);
+
+    pthread_mutex_unlock(&g_bt_mutex);
+    return line_idx;
+}

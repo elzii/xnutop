@@ -12,6 +12,9 @@
 #include <sys/time.h>
 #include <sys/proc_info.h>
 #include <libproc.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/if_dl.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,6 +103,27 @@ static bool g_sort_descending = true;
 static bool g_detail_open = false;
 static bool g_show_lifetime_totals = false;
 static bool g_show_chart = true;
+
+#define MAX_NET_IFS 32
+
+typedef struct {
+    char name[IFNAMSIZ];
+    uint64_t total_rx;
+    uint64_t total_tx;
+    uint64_t session_rx;
+    uint64_t session_tx;
+    uint64_t last_raw_rx;
+    uint64_t last_raw_tx;
+    double rate_rx;
+    double rate_tx;
+    double last_update;
+    bool has_baseline;
+    bool active;
+} NetInterfaceRecord;
+
+static NetInterfaceRecord g_interfaces[MAX_NET_IFS];
+static int g_if_count = 0;
+static int g_current_if_idx = 0;
 
 static double get_time_sec(void) {
     struct timeval tv;
@@ -923,6 +947,33 @@ int netmon_render_chart_lines(char lines[7][1024], int width) {
     return 7;
 }
 
+static void format_col_hdr(char *out, size_t out_len, const char *title, bool is_sorted, const char *ind, int width, bool align_right, bool is_active) {
+    char raw[64];
+    if (is_sorted) {
+        snprintf(raw, sizeof(raw), "%s%s", title, ind);
+    } else {
+        snprintf(raw, sizeof(raw), "%s", title);
+    }
+    int d_len = term_display_width(raw);
+    int pad = width - d_len;
+    if (pad < 0) pad = 0;
+
+    const char *clr = is_sorted ? (is_active ? "\033[1;36m" : "\033[1;33m") : (is_active ? "\033[1;37m" : "\033[0;37m");
+
+    int off = 0;
+    off += snprintf(out + off, out_len - off, "%s", clr);
+    if (align_right) {
+        for (int i = 0; i < pad && off < (int)out_len - 1; i++) out[off++] = ' ';
+        out[off] = '\0';
+        off += snprintf(out + off, out_len - off, "%s", raw);
+    } else {
+        off += snprintf(out + off, out_len - off, "%s", raw);
+        for (int i = 0; i < pad && off < (int)out_len - 1; i++) out[off++] = ' ';
+        out[off] = '\0';
+    }
+    off += snprintf(out + off, out_len - off, "\033[0m");
+}
+
 int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int scroll_offset, bool is_active) {
     pthread_mutex_lock(&g_mutex);
 
@@ -941,20 +992,19 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
     int name_w  = width - fixed;
     if (name_w < 14) name_w = 14;
 
-    char pid_hdr[16], down_hdr[16], up_hdr[16], rx_hdr[16], tx_hdr[16], conn_hdr[16];
-    snprintf(pid_hdr, sizeof(pid_hdr), "%s%s", "PID", g_sort_by == NET_SORT_PID ? ind : "");
-    snprintf(conn_hdr, sizeof(conn_hdr), "%s%s", "CONN", g_sort_by == NET_SORT_CONNS ? ind : "");
-    snprintf(down_hdr, sizeof(down_hdr), "%s%s", "DOWN/s", g_sort_by == NET_SORT_DOWN_RATE ? ind : "");
-    snprintf(up_hdr, sizeof(up_hdr), "%s%s", "UP/s", g_sort_by == NET_SORT_UP_RATE ? ind : "");
-    snprintf(rx_hdr, sizeof(rx_hdr), "%s%s", "TOT RX", g_sort_by == NET_SORT_TOTAL_RX ? ind : "");
-    snprintf(tx_hdr, sizeof(tx_hdr), "%s%s", "TOT TX", g_sort_by == NET_SORT_TOTAL_TX ? ind : "");
+    char h_pid[64], h_name[64], h_conn[64], h_down[64], h_up[64], h_rx[64], h_tx[64];
+    format_col_hdr(h_pid, sizeof(h_pid), "PID", g_sort_by == NET_SORT_PID, ind, pid_w, false, is_active);
+    format_col_hdr(h_name, sizeof(h_name), "PROCESS", g_sort_by == NET_SORT_NAME, ind, name_w, false, is_active);
+    format_col_hdr(h_conn, sizeof(h_conn), "CONN", g_sort_by == NET_SORT_CONNS, ind, conn_w, true, is_active);
+    format_col_hdr(h_down, sizeof(h_down), "DOWN/s", g_sort_by == NET_SORT_DOWN_RATE, ind, down_w, true, is_active);
+    format_col_hdr(h_up, sizeof(h_up), "UP/s", g_sort_by == NET_SORT_UP_RATE, ind, up_w, true, is_active);
+    format_col_hdr(h_rx, sizeof(h_rx), "TOT RX", g_sort_by == NET_SORT_TOTAL_RX, ind, rx_w, true, is_active);
+    format_col_hdr(h_tx, sizeof(h_tx), "TOT TX", g_sort_by == NET_SORT_TOTAL_TX, ind, tx_w, true, is_active);
 
     // Header matching dashboard style
     snprintf(lines[line_idx++], 1024,
-             "  %s%-*s %-*.*s %*s %*s %*s %*s %*s  IN ↹ OUT\033[0m",
-             is_active ? "\033[1;36m" : "\033[1;37m",
-             pid_w, pid_hdr, name_w, name_w, "PROCESS", conn_w, conn_hdr,
-             down_w, down_hdr, up_w, up_hdr, rx_w, rx_hdr, tx_w, tx_hdr);
+             "  %s %s %s %s %s %s %s  \033[1;37mIN ↹ OUT\033[0m",
+             h_pid, h_name, h_conn, h_down, h_up, h_rx, h_tx);
 
     // Separator rule
     char sep[512] = {0};
@@ -1005,19 +1055,21 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
             for (int k = 0; k < tx_blocks; k++) mtoff += sprintf(meter_tx + mtoff, "%s", get_rate_block(p->rate_tx / max_tx));
             for (int k = 0; k < half_m - tx_blocks; k++) mtoff += sprintf(meter_tx + mtoff, " ");
 
+            const char *bg = is_sel ? CLR_SEL_BG : "";
+            const char *rst = is_sel ? ("\033[0m" CLR_SEL_BG) : "\033[0m";
+
             snprintf(lines[line_idx++], 1024,
-                     "  %s%-*d %-*.*s %*d %*s %*s %*s %*s  %s%s%s%s%s",
-                     is_sel ? CLR_SEL_BG : "",
-                     pid_w, p->pid,
-                     name_w, name_w, p->name,
-                     conn_w, p->conns,
-                     down_w, s_down,
-                     up_w, s_up,
-                     rx_w, s_rx,
-                     tx_w, s_tx,
-                     CLR_GREEN, meter_rx,
-                     CLR_RED, meter_tx,
-                     CLR_RESET);
+                     "  %s\033[38;5;117m%-*d%s \033[38;5;221m%-*.*s%s \033[38;5;152m%*d%s \033[1;32m%*s%s \033[1;91m%*s%s \033[38;5;114m%*s%s \033[38;5;203m%*s%s  \033[1;32m%s%s\033[1;91m%s\033[0m",
+                     bg,
+                     pid_w, p->pid, rst,
+                     name_w, name_w, p->name, rst,
+                     conn_w, p->conns, rst,
+                     down_w, s_down, rst,
+                     up_w, s_up, rst,
+                     rx_w, s_rx, rst,
+                     tx_w, s_tx, rst,
+                     meter_rx, rst,
+                     meter_tx);
         } else {
             snprintf(lines[line_idx++], 1024, "  \033[38;5;240m--\033[0m");
         }

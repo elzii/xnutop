@@ -28,6 +28,7 @@
 #import <ctype.h>
 #import <pthread.h>
 #include "netmon.h"
+#import "bluetooth.h"
 
 // ---------------------------------------------------------------------------
 // Forward declarations for private IOHIDEvent APIs (temperature sensors)
@@ -54,7 +55,7 @@ typedef enum {
     SEC_MEMORY,
     SEC_CPU_CORES,
     SEC_CPU_GRAPH,
-    SEC_PROC,
+    SEC_BT_DEVICES,
     SEC_NET_CHART,
     SEC_NET_PROC,
     SEC_COUNT
@@ -65,7 +66,7 @@ static const char *kSectionNames[SEC_COUNT] = {
     "🧠 Memory :: RAM Monitor",
     "🟪 CPU :: Core Usage Monitor",
     "🟣 CPU :: Activity Graph",
-    "🔶 PROC :: Processes Monitor",
+    "🌀 BLUETOOTH :: Nearby Devices",
     "🌐 NET :: Bandwidth Monitor",
     "📡 NET :: Network Processes & Sockets"
 };
@@ -95,13 +96,8 @@ static bool g_show_hint = false;
 static bool g_once = false;
 
 static SectionIndex g_current_section = SEC_CPU_CORES;
-static bool g_search_mode = false;
-static char g_search_query[64] = {0};
-static int g_proc_sort_col = 0; // 0: CPU%, 1: MEM%, 2: PID, 3: NAME
-static int g_proc_sort_asc = 0; // 0: desc, 1: asc
-static int g_proc_scroll = 0;
+static int g_bt_scroll = 0;
 static int g_net_proc_scroll = 0;
-static int g_proc_selected = 0;
 static int g_view_scroll = 0;
 
 static struct termios g_orig_termios;
@@ -717,146 +713,6 @@ static void collect_cpu_gpu(CpuGpuSnapshot *cg, uint64_t mem_used, uint64_t mem_
 }
 
 // ---------------------------------------------------------------------------
-// Processes Data Model
-// ---------------------------------------------------------------------------
-typedef struct {
-    pid_t pid;
-    uint64_t total_time;
-    uint64_t mem_bytes;
-    char name[64];
-    double cpu_pct;
-    double mem_pct;
-} ProcessEntry;
-
-static ProcessEntry *g_prev_procs = NULL;
-static int g_prev_proc_count = 0;
-static uint64_t g_prev_proc_ts = 0;
-
-static ProcessEntry *g_filtered_procs = NULL;
-static int g_filtered_count = 0;
-
-static int proc_compare(const void *a, const void *b) {
-    const ProcessEntry *pa = (const ProcessEntry *)a;
-    const ProcessEntry *pb = (const ProcessEntry *)b;
-    int res = 0;
-    if (g_proc_sort_col == 0) { // CPU%
-        double diff = pb->cpu_pct - pa->cpu_pct;
-        if (fabs(diff) > 0.05) {
-            res = (diff > 0) ? 1 : -1;
-        } else {
-            double mdiff = pb->mem_pct - pa->mem_pct;
-            if (fabs(mdiff) > 0.05) res = (mdiff > 0) ? 1 : -1;
-            else res = (pb->pid > pa->pid) ? 1 : -1;
-        }
-    } else if (g_proc_sort_col == 1) { // MEM%
-        double diff = pb->mem_pct - pa->mem_pct;
-        if (fabs(diff) > 0.05) {
-            res = (diff > 0) ? 1 : -1;
-        } else {
-            double cdiff = pb->cpu_pct - pa->cpu_pct;
-            if (fabs(cdiff) > 0.05) res = (cdiff > 0) ? 1 : -1;
-            else res = (pb->pid > pa->pid) ? 1 : -1;
-        }
-    } else if (g_proc_sort_col == 2) { // PID
-        res = (pa->pid > pb->pid) ? 1 : (pa->pid < pb->pid ? -1 : 0);
-    } else if (g_proc_sort_col == 3) { // NAME
-        res = strcasecmp(pa->name, pb->name);
-    }
-    return g_proc_sort_asc ? -res : res;
-}
-
-static void collect_processes(uint64_t total_ram) {
-    uint64_t now_ts = mach_absolute_time();
-    mach_timebase_info_data_t tb;
-    mach_timebase_info(&tb);
-
-    int numPids = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
-    if (numPids <= 0) return;
-    pid_t *pids = (pid_t *)malloc(sizeof(pid_t) * numPids);
-    int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, sizeof(pid_t) * numPids);
-    int count = bytes / sizeof(pid_t);
-
-    ProcessEntry *curr = (ProcessEntry *)calloc(count, sizeof(ProcessEntry));
-    int valid = 0;
-
-    double elapsed_sec = 0.0;
-    if (g_prev_proc_ts > 0 && now_ts > g_prev_proc_ts) {
-        uint64_t diff_mach = now_ts - g_prev_proc_ts;
-        uint64_t diff_ns = (diff_mach * tb.numer) / tb.denom;
-        elapsed_sec = (double)diff_ns / 1000000000.0;
-    }
-
-    for (int i = 0; i < count; i++) {
-        pid_t p = pids[i];
-        if (p <= 0) continue;
-        struct proc_taskinfo ti;
-        if (proc_pidinfo(p, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == sizeof(ti)) {
-            curr[valid].pid = p;
-            curr[valid].total_time = ti.pti_total_user + ti.pti_total_system;
-            curr[valid].mem_bytes = ti.pti_resident_size;
-            curr[valid].mem_pct = total_ram > 0 ? ((double)ti.pti_resident_size / (double)total_ram) * 100.0 : 0.0;
-            proc_name(p, curr[valid].name, sizeof(curr[valid].name));
-            if (curr[valid].name[0] == '\0') {
-                snprintf(curr[valid].name, sizeof(curr[valid].name), "PID %d", p);
-            }
-
-            // Compute CPU% vs prev sample
-            if (elapsed_sec > 0.05 && g_prev_procs) {
-                for (int j = 0; j < g_prev_proc_count; j++) {
-                    if (g_prev_procs[j].pid == p) {
-                        if (curr[valid].total_time >= g_prev_procs[j].total_time) {
-                            uint64_t dt_ns = curr[valid].total_time - g_prev_procs[j].total_time;
-                            double pct = ((double)dt_ns / 1000000000.0) / elapsed_sec * 100.0;
-                            curr[valid].cpu_pct = pct;
-                        }
-                        break;
-                    }
-                }
-            } else if (g_prev_procs) {
-                // If interval was too short (instant re-render from keypress), preserve previous CPU%
-                for (int j = 0; j < g_prev_proc_count; j++) {
-                    if (g_prev_procs[j].pid == p) {
-                        curr[valid].cpu_pct = g_prev_procs[j].cpu_pct;
-                        break;
-                    }
-                }
-            }
-            valid++;
-        }
-    }
-    free(pids);
-
-    // Filter by search query if applicable
-    free(g_filtered_procs);
-    g_filtered_procs = (ProcessEntry *)malloc(sizeof(ProcessEntry) * (valid ? valid : 1));
-    g_filtered_count = 0;
-
-    for (int i = 0; i < valid; i++) {
-        if (g_search_query[0] != '\0') {
-            char pidBuf[16];
-            snprintf(pidBuf, sizeof(pidBuf), "%d", curr[i].pid);
-            if (!strcasestr(curr[i].name, g_search_query) && !strstr(pidBuf, g_search_query)) {
-                continue;
-            }
-        }
-        g_filtered_procs[g_filtered_count++] = curr[i];
-    }
-
-    // Sort
-    qsort(g_filtered_procs, g_filtered_count, sizeof(ProcessEntry), proc_compare);
-
-    // Save prev procs only on valid measurement intervals
-    if (elapsed_sec > 0.05 || !g_prev_procs) {
-        free(g_prev_procs);
-        g_prev_procs = curr;
-        g_prev_proc_count = valid;
-        g_prev_proc_ts = now_ts;
-    } else {
-        free(curr);
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 #define MAX_BUFFER_LINES 512
@@ -1204,57 +1060,27 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     g_sec_end[SEC_CPU_GRAPH] = g_left_line_count - 1;
     buf_left_line("");
 
-    // Section 4: 🔶 PROC :: Processes Monitor
-    g_sec_start[SEC_PROC] = g_left_line_count;
-    draw_section_header_to_buf(hdr, sizeof(hdr), SEC_PROC, left_w);
+    // Section 4: 🌀 BLUETOOTH :: Nearby Devices
+    g_sec_start[SEC_BT_DEVICES] = g_left_line_count;
+    draw_section_header_to_buf(hdr, sizeof(hdr), SEC_BT_DEVICES, left_w);
     buf_left_line("%s", hdr);
 
-    const char *ind = g_proc_sort_asc ? "▲" : "▼";
-    char pidHdr[32], nameHdr[32], cpuHdr[32], memHdr[32];
-
-    if (g_proc_sort_col == 2) snprintf(pidHdr, sizeof(pidHdr), "PID%s    ", ind);
-    else                      snprintf(pidHdr, sizeof(pidHdr), "PID     ");
-
-    if (g_proc_sort_col == 3) snprintf(nameHdr, sizeof(nameHdr), "NAME%s                     ", ind);
-    else                      snprintf(nameHdr, sizeof(nameHdr), "NAME                      ");
-
-    if (g_proc_sort_col == 0) snprintf(cpuHdr, sizeof(cpuHdr), "   CPU%%%s", ind);
-    else                      snprintf(cpuHdr, sizeof(cpuHdr), "    CPU%%");
-
-    if (g_proc_sort_col == 1) snprintf(memHdr, sizeof(memHdr), "   MEM%%%s", ind);
-    else                      snprintf(memHdr, sizeof(memHdr), "    MEM%%");
-
-    buf_left_line("  %s%s %s %s %s       MEMORY\033[0m",
-                  g_current_section == SEC_PROC ? "\033[1;36m" : "\033[1;37m",
-                  pidHdr, nameHdr, cpuHdr, memHdr);
-    buf_left_line("  %s%s\033[0m",
-                  g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m", sepLeftStr);
-
-    int visible_proc_rows = 10;
-    if (g_proc_scroll < 0) g_proc_scroll = 0;
-    if (g_proc_scroll > g_filtered_count - visible_proc_rows && g_filtered_count > visible_proc_rows) {
-        g_proc_scroll = g_filtered_count - visible_proc_rows;
+    int bt_rows = 10;
+    int bt_total = bluetooth_get_count();
+    int bt_sel = bluetooth_get_selected_index();
+    if (bt_sel < g_bt_scroll) g_bt_scroll = bt_sel;
+    if (bt_sel >= g_bt_scroll + bt_rows) g_bt_scroll = bt_sel - bt_rows + 1;
+    if (g_bt_scroll < 0) g_bt_scroll = 0;
+    if (g_bt_scroll > bt_total - bt_rows && bt_total > bt_rows) {
+        g_bt_scroll = bt_total - bt_rows;
     }
 
-    for (int i = 0; i < visible_proc_rows; i++) {
-        int idx = g_proc_scroll + i;
-        if (idx < g_filtered_count) {
-            ProcessEntry pe = g_filtered_procs[idx];
-            bool is_selected = (g_current_section == SEC_PROC && idx == g_proc_selected);
-
-            char line[LINE_BUFFER_LEN];
-            snprintf(line, sizeof(line), "  %s%-8d %-26.26s %7.1f%% %7.1f%%   %10s%s",
-                     is_selected ? "\033[48;5;238m\033[1m" : "",
-                     pe.pid, pe.name, pe.cpu_pct, pe.mem_pct,
-                     [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String],
-                     is_selected ? "\033[0m" : "");
-            buf_left_line("%s", line);
-        } else {
-            buf_left_line("  \033[38;5;240m--\033[0m");
-        }
+    char bt_lines[32][1024];
+    int bt_count = bluetooth_render_lines(bt_lines, bt_rows + 3, left_w, g_bt_scroll, g_current_section == SEC_BT_DEVICES);
+    for (int i = 0; i < bt_count; i++) {
+        buf_left_line("%s", bt_lines[i]);
     }
-    buf_left_line("  \033[0;37m%s\033[0m", sepLeftStr);
-    g_sec_end[SEC_PROC] = g_left_line_count - 1;
+    g_sec_end[SEC_BT_DEVICES] = g_left_line_count - 1;
 
     // -----------------------------------------------------------------------
     // RIGHT PANE: Network Monitor (Bandwidth chart + Processes + Sockets)
@@ -1415,12 +1241,10 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         // Pinned Bottom Status Bar on row 'rows' (NO trailing newline!)
         printf("\033[%d;1H", rows);
         printf("\x1b[48;5;235m\x1b[1m");
-        if (g_search_mode) {
-            printf("\x1b[1;37m  🔍 Search PROC: %s█   \x1b[38;5;245m(Esc: cancel, Enter: apply)", g_search_query);
-        } else if (g_show_hint) {
-            printf("\x1b[1;37m  [?] Help: \x1b[38;5;255mAVAILABLE = FREE + CACHED | [←/→] Panes | [Tab] Section | [Enter] Sockets | [s] Sort | [t] Totals | [?] Hide");
+        if (g_show_hint) {
+            printf("\x1b[1;37m  [?] Help: \x1b[38;5;255mAVAILABLE = FREE + CACHED | [←/→] Panes | [Tab] Section | [Enter] Sockets | [s] Sort | [r] Rev Sort | [t] Totals | [?] Hide");
         } else {
-            printf("\x1b[1;37m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [←/→] Panes | [↑/↓] Select | [s] Sort | [Enter] Sockets | [/] Search | [?] Help | [q] Quit");
+            printf("\x1b[1;37m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [←/→] Panes | [↑/↓] Select | [s] Sort | [r] Rev Sort | [Enter] Sockets | [?] Help | [q] Quit");
         }
         fputs("\x1b[K\x1b[0m", stdout);
         fflush(stdout);
@@ -1429,7 +1253,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         for (int i = 0; i < g_total_render_lines; i++) {
             printf("%s\n", g_render_lines[i]);
         }
-        printf("\n  Tip: [Tab/Shift+Tab] Hop Section | [←/→] Panes | [↑/↓] Select | [s] Sort | [Enter] Sockets | [?] Help | [q] Quit\n");
+        printf("\n  Tip: [Tab/Shift+Tab] Hop Section | [←/→] Panes | [↑/↓] Select | [s] Sort | [r] Rev Sort | [Enter] Sockets | [?] Help | [q] Quit\n");
         fflush(stdout);
     }
 }
@@ -1536,10 +1360,13 @@ int main(int argc, char **argv) {
         CpuGpuSnapshot cg;
         memset(&cg, 0, sizeof(cg));
 
-        // Initial warm-up sample for CPU and processes so the first render has valid deltas
+        // Initial warm-up sample for CPU and memory so the first render has valid deltas
         collect_memory(&currMem);
         collect_cpu_gpu(&cg, currMem.used, currMem.total);
-        collect_processes(currMem.total);
+
+        // Initialize Bluetooth monitor
+        bluetooth_init();
+        bluetooth_poll();
 
         // Initialize and warm up network monitor
         netmon_init();
@@ -1572,8 +1399,8 @@ int main(int argc, char **argv) {
             // Collect CPU & GPU data
             collect_cpu_gpu(&cg, currMem.used, currMem.total);
 
-            // Collect processes
-            collect_processes(currMem.total);
+            // Poll Bluetooth devices
+            bluetooth_poll();
 
             // In --once mode, perform one direct poll so network stats are filled
             if (g_once) {
@@ -1614,184 +1441,238 @@ int main(int argc, char **argv) {
                     if (pret > 0 && (pfd.revents & POLLIN)) {
                         char ch = 0;
                         if (read(STDIN_FILENO, &ch, 1) == 1) {
-                            if (g_search_mode) {
-                                if (ch == 27) { // Escape
-                                    g_search_mode = false;
-                                    g_search_query[0] = '\0';
-                                    break;
-                                } else if (ch == '\n' || ch == '\r') {
-                                    g_search_mode = false;
-                                    break;
-                                } else if (ch == 127 || ch == 8) { // Backspace
-                                    int qlen = (int)strlen(g_search_query);
-                                    if (qlen > 0) g_search_query[qlen - 1] = '\0';
-                                    break;
-                                } else if (isprint(ch)) {
-                                    int qlen = (int)strlen(g_search_query);
-                                    if (qlen < (int)sizeof(g_search_query) - 1) {
-                                        g_search_query[qlen] = ch;
-                                        g_search_query[qlen + 1] = '\0';
-                                    }
-                                    break;
+                            if (ch == 'q' || ch == 'Q' || ch == 3) {
+                                g_running = 0;
+                                break;
+                            } else if (ch == '\t') { // Tab
+                                g_current_section = (g_current_section + 1) % SEC_COUNT;
+                                break;
+                            } else if (ch == 's' || ch == 'S') { // Cycle Sort
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_cycle_sort();
+                                } else if (g_current_section == SEC_BT_DEVICES) {
+                                    bluetooth_cycle_sort();
                                 }
-                            } else {
-                                if (ch == 'q' || ch == 'Q' || ch == 3) {
-                                    g_running = 0;
-                                    break;
-                                } else if (ch == '\t') { // Tab
-                                    g_current_section = (g_current_section + 1) % SEC_COUNT;
-                                    break;
-                                } else if (ch == '/' || ch == 'f') { // Search
-                                    g_current_section = SEC_PROC;
-                                    g_search_mode = true;
-                                    break;
-                                } else if (ch == 's' || ch == 'S') { // Sort
-                                    if (g_current_section == SEC_NET_PROC) {
-                                        netmon_cycle_sort();
-                                    } else {
-                                        if (g_proc_sort_col == 0) g_proc_sort_col = 1;
-                                        else if (g_proc_sort_col == 1) g_proc_sort_col = 0;
-                                        else g_proc_sort_col = 0;
-                                        g_current_section = SEC_PROC;
-                                    }
-                                    break;
-                                } else if (ch == 'c' || ch == 'C') { // Sort by CPU%
-                                    if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
-                                    else { g_proc_sort_col = 0; g_proc_sort_asc = 0; }
-                                    g_current_section = SEC_PROC;
-                                    break;
-                                } else if (ch == 'm' || ch == 'M') { // Sort by MEM%
-                                    if (g_proc_sort_col == 1) g_proc_sort_asc = !g_proc_sort_asc;
-                                    else { g_proc_sort_col = 1; g_proc_sort_asc = 0; }
-                                    g_current_section = SEC_PROC;
-                                    break;
-                                } else if (ch == 'p' || ch == 'P') { // Sort by PID
-                                    if (g_proc_sort_col == 2) g_proc_sort_asc = !g_proc_sort_asc;
-                                    else { g_proc_sort_col = 2; g_proc_sort_asc = 0; }
-                                    g_current_section = SEC_PROC;
-                                    break;
-                                } else if (ch == 'n' || ch == 'N') { // Sort by NAME
-                                    if (g_proc_sort_col == 3) g_proc_sort_asc = !g_proc_sort_asc;
-                                    else { g_proc_sort_col = 3; g_proc_sort_asc = 0; }
-                                    g_current_section = SEC_PROC;
-                                    break;
-                                } else if (ch == 'r' || ch == 'R') { // Reverse sort
-                                    if (g_current_section == SEC_NET_PROC) {
-                                        netmon_toggle_sort_dir();
-                                    } else {
-                                        g_proc_sort_asc = !g_proc_sort_asc;
-                                    }
-                                    break;
-                                } else if (ch == 't' || ch == 'T') { // Toggle totals
+                                break;
+                            } else if (ch == 'r' || ch == 'R') { // Reverse sort
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_toggle_sort_dir();
+                                } else if (g_current_section == SEC_BT_DEVICES) {
+                                    bluetooth_toggle_sort_dir();
+                                }
+                                break;
+                            } else if (ch == 'p' || ch == 'P') { // Sort by PID (net) or TYPE (bt)
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_set_sort(NET_SORT_PID);
+                                } else if (g_current_section == SEC_BT_DEVICES) {
+                                    bluetooth_set_sort(BT_SORT_TYPE);
+                                }
+                                break;
+                            } else if (ch == 'n' || ch == 'N') { // Sort by Name
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_set_sort(NET_SORT_NAME);
+                                } else if (g_current_section == SEC_BT_DEVICES) {
+                                    bluetooth_set_sort(BT_SORT_NAME);
+                                }
+                                break;
+                            } else if (ch == 'c' || ch == 'C') { // Sort by CONN
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_set_sort(NET_SORT_CONNS);
+                                }
+                                break;
+                            } else if (ch == 'd' || ch == 'D') { // Sort by DOWN rate
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_set_sort(NET_SORT_DOWN_RATE);
+                                }
+                                break;
+                            } else if (ch == 'u' || ch == 'U') { // Sort by UP rate
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_set_sort(NET_SORT_UP_RATE);
+                                }
+                                break;
+                            } else if (ch == 'x' || ch == 'X') { // Sort by TOT RX
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_set_sort(NET_SORT_TOTAL_RX);
+                                }
+                                break;
+                            } else if (ch == 'y' || ch == 'Y') { // Sort by TOT TX
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_set_sort(NET_SORT_TOTAL_TX);
+                                }
+                                break;
+                            } else if (ch == 't' || ch == 'T') { // Toggle totals (net) or Sort by STATUS (bt)
+                                if (g_current_section == SEC_NET_PROC) {
                                     netmon_toggle_totals();
-                                    break;
-                                } else if (ch == 'g' || ch == 'G') { // Toggle network chart
-                                    netmon_toggle_chart();
-                                    break;
-                                } else if (ch == 'd' || ch == 'D' || ch == '\n' || ch == '\r') {
-                                    if (g_current_section == SEC_NET_PROC) {
-                                        netmon_toggle_drawer();
-                                    }
-                                    break;
-                                } else if (ch == ' ') {
-                                    if (g_current_section == SEC_NET_PROC) {
-                                        netmon_toggle_drawer();
-                                    }
-                                    break;
-                                } else if (ch == '?' || ch == 'h' || ch == 'H') {
-                                    g_show_hint = !g_show_hint;
-                                    break;
-                                } else if (ch == 27) { // Escape sequence
-                                    struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
-                                    if (poll(&pfd2, 1, 25) > 0) {
-                                        char seq[16];
-                                        int n = (int)read(STDIN_FILENO, seq, sizeof(seq) - 1);
-                                        if (n > 0) {
-                                            seq[n] = '\0';
-                                            if (seq[0] == '[' && seq[1] == 'Z') { // Shift+Tab
+                                } else if (g_current_section == SEC_BT_DEVICES) {
+                                    bluetooth_set_sort(BT_SORT_STATUS);
+                                }
+                                break;
+                            } else if (ch == 'i' || ch == 'I') { // Sort by SIGNAL/RSSI (bt)
+                                if (g_current_section == SEC_BT_DEVICES) {
+                                    bluetooth_set_sort(BT_SORT_RSSI);
+                                }
+                                break;
+                            } else if (ch == 'a' || ch == 'A') { // Sort by ADDRESS (bt)
+                                if (g_current_section == SEC_BT_DEVICES) {
+                                    bluetooth_set_sort(BT_SORT_ADDR);
+                                }
+                                break;
+                            } else if (ch == 'g' || ch == 'G') { // Toggle network chart
+                                netmon_toggle_chart();
+                                break;
+                            } else if (ch == '\n' || ch == '\r' || ch == ' ') {
+                                if (g_current_section == SEC_NET_PROC) {
+                                    netmon_toggle_drawer();
+                                }
+                                break;
+                            } else if (ch == '?' || ch == 'h' || ch == 'H') {
+                                g_show_hint = !g_show_hint;
+                                break;
+                            } else if (ch == 27) { // Escape sequence
+                                struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
+                                if (poll(&pfd2, 1, 25) > 0) {
+                                    char seq[16];
+                                    int n = (int)read(STDIN_FILENO, seq, sizeof(seq) - 1);
+                                    if (n > 0) {
+                                        seq[n] = '\0';
+                                        if (seq[0] == '[' && seq[1] == 'Z') { // Shift+Tab
+                                            g_current_section = (g_current_section + SEC_COUNT - 1) % SEC_COUNT;
+                                            break;
+                                        } else if (seq[0] == '[' && seq[1] == 'A') { // Up arrow
+                                            if (g_current_section == SEC_BT_DEVICES) {
+                                                bluetooth_select_prev();
+                                            } else if (g_current_section == SEC_NET_PROC) {
+                                                netmon_select_prev();
+                                            } else {
                                                 g_current_section = (g_current_section + SEC_COUNT - 1) % SEC_COUNT;
-                                                break;
-                                            } else if (seq[0] == '[' && seq[1] == 'A') { // Up arrow
-                                                if (g_current_section == SEC_PROC) {
-                                                    if (g_proc_selected > 0) g_proc_selected--;
-                                                    if (g_proc_selected < g_proc_scroll) g_proc_scroll = g_proc_selected;
-                                                } else if (g_current_section == SEC_NET_PROC) {
-                                                    netmon_select_prev();
-                                                } else {
-                                                    g_current_section = (g_current_section + SEC_COUNT - 1) % SEC_COUNT;
-                                                }
-                                                break;
-                                            } else if (seq[0] == '[' && seq[1] == 'B') { // Down arrow
-                                                if (g_current_section == SEC_PROC) {
-                                                    if (g_proc_selected < g_filtered_count - 1) g_proc_selected++;
-                                                    if (g_proc_selected >= g_proc_scroll + 10) g_proc_scroll++;
-                                                } else if (g_current_section == SEC_NET_PROC) {
-                                                    netmon_select_next();
-                                                } else {
-                                                    g_current_section = (g_current_section + 1) % SEC_COUNT;
-                                                }
-                                                break;
-                                            } else if (seq[0] == '[' && seq[1] == 'C') { // Right arrow -> Jump to Right Pane
-                                                if (g_current_section < SEC_NET_CHART) {
-                                                    g_current_section = SEC_NET_PROC;
-                                                }
-                                                break;
-                                            } else if (seq[0] == '[' && seq[1] == 'D') { // Left arrow -> Jump to Left Pane
-                                                if (g_current_section >= SEC_NET_CHART) {
-                                                    g_current_section = SEC_PROC;
-                                                }
-                                                break;
-                                            } else if (seq[0] == '[' && seq[1] == '<') { // SGR Mouse click
-                                                int btn = 0, px = 0, py = 0;
-                                                char mode = 0;
-                                                if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M' && btn == 0) {
-                                                    int cur_left_w = (cols >= 180) ? 82 : 80;
-                                                    if (cols >= 120 && px > cur_left_w + 1) {
-                                                        // Click on Right pane
-                                                        if (py <= g_sec_end[SEC_NET_CHART] - g_view_scroll + 1) {
-                                                            g_current_section = SEC_NET_CHART;
-                                                        } else {
-                                                            g_current_section = SEC_NET_PROC;
-                                                        }
+                                            }
+                                            break;
+                                        } else if (seq[0] == '[' && seq[1] == 'B') { // Down arrow
+                                            if (g_current_section == SEC_BT_DEVICES) {
+                                                bluetooth_select_next();
+                                            } else if (g_current_section == SEC_NET_PROC) {
+                                                netmon_select_next();
+                                            } else {
+                                                g_current_section = (g_current_section + 1) % SEC_COUNT;
+                                            }
+                                            break;
+                                        } else if (seq[0] == '[' && seq[1] == 'C') { // Right arrow -> Jump to Right Pane
+                                            if (g_current_section < SEC_NET_CHART) {
+                                                g_current_section = SEC_NET_PROC;
+                                            }
+                                            break;
+                                        } else if (seq[0] == '[' && seq[1] == 'D') { // Left arrow -> Jump to Left Pane
+                                            if (g_current_section >= SEC_NET_CHART) {
+                                                g_current_section = SEC_BT_DEVICES;
+                                            }
+                                            break;
+                                        } else if (seq[0] == '[' && seq[1] == '<') { // SGR Mouse click
+                                            int btn = 0, px = 0, py = 0;
+                                            char mode = 0;
+                                            if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M' && btn == 0) {
+                                                int cur_left_w = (cols >= 180) ? 82 : 80;
+                                                if (cols >= 120 && px > cur_left_w + 1) {
+                                                    // Click on Right pane
+                                                    if (py <= g_sec_end[SEC_NET_CHART] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_NET_CHART;
                                                     } else {
-                                                        // Click on Left pane
-                                                        int proc_hdr_row = g_sec_start[SEC_PROC] - g_view_scroll + 2;
-                                                        if (py == proc_hdr_row) {
-                                                            g_current_section = SEC_PROC;
-                                                            if (px >= 2 && px <= 10) { // PID
-                                                                if (g_proc_sort_col == 2) g_proc_sort_asc = !g_proc_sort_asc;
-                                                                else { g_proc_sort_col = 2; g_proc_sort_asc = 0; }
-                                                            } else if (px >= 11 && px <= 37) { // NAME
-                                                                if (g_proc_sort_col == 3) g_proc_sort_asc = !g_proc_sort_asc;
-                                                                else { g_proc_sort_col = 3; g_proc_sort_asc = 0; }
-                                                            } else if (px >= 38 && px <= 46) { // CPU%
-                                                                if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
-                                                                else { g_proc_sort_col = 0; g_proc_sort_asc = 0; }
-                                                            } else if (px >= 47) { // MEM% / MEMORY
-                                                                if (g_proc_sort_col == 1) g_proc_sort_asc = !g_proc_sort_asc;
-                                                                else { g_proc_sort_col = 1; g_proc_sort_asc = 0; }
+                                                        g_current_section = SEC_NET_PROC;
+                                                        int net_hdr_row = g_sec_start[SEC_NET_PROC] - g_view_scroll + 2;
+                                                        if (py == net_hdr_row) {
+                                                            int rx = px - (cur_left_w + 3);
+                                                            int pid_w = 6, conn_w = 4, down_w = 9, up_w = 9, rx_w = 8, tx_w = 8, meter_w = 8;
+                                                            int fixed = 2 + pid_w + 1 + conn_w + 1 + down_w + 1 + up_w + 1 + rx_w + 1 + tx_w + 2 + meter_w + 2;
+                                                            int right_w = cols - (cur_left_w + 3);
+                                                            int name_w = right_w - fixed;
+                                                            if (name_w < 14) name_w = 14;
+
+                                                            int c_pid_start = 2;
+                                                            int c_pid_end   = c_pid_start + pid_w;
+                                                            int c_name_start = c_pid_end + 1;
+                                                            int c_name_end   = c_name_start + name_w;
+                                                            int c_conn_start = c_name_end + 1;
+                                                            int c_conn_end   = c_conn_start + conn_w;
+                                                            int c_down_start = c_conn_end + 1;
+                                                            int c_down_end   = c_down_start + down_w;
+                                                            int c_up_start   = c_down_end + 1;
+                                                            int c_up_end     = c_up_start + up_w;
+                                                            int c_rx_start   = c_up_end + 1;
+                                                            int c_rx_end     = c_rx_start + rx_w;
+                                                            int c_tx_start   = c_rx_end + 1;
+                                                            int c_tx_end     = c_tx_start + tx_w;
+
+                                                            if (rx >= c_pid_start && rx <= c_pid_end) {
+                                                                netmon_set_sort(NET_SORT_PID);
+                                                            } else if (rx >= c_name_start && rx <= c_name_end) {
+                                                                netmon_set_sort(NET_SORT_NAME);
+                                                            } else if (rx >= c_conn_start && rx <= c_conn_end) {
+                                                                netmon_set_sort(NET_SORT_CONNS);
+                                                            } else if (rx >= c_down_start && rx <= c_down_end) {
+                                                                netmon_set_sort(NET_SORT_DOWN_RATE);
+                                                            } else if (rx >= c_up_start && rx <= c_up_end) {
+                                                                netmon_set_sort(NET_SORT_UP_RATE);
+                                                            } else if (rx >= c_rx_start && rx <= c_rx_end) {
+                                                                netmon_set_sort(NET_SORT_TOTAL_RX);
+                                                            } else if (rx >= c_tx_start && rx <= c_tx_end) {
+                                                                netmon_set_sort(NET_SORT_TOTAL_TX);
                                                             }
-                                                        } else if (py >= g_sec_start[SEC_VOLUMES] - g_view_scroll + 1 && py <= g_sec_end[SEC_VOLUMES] - g_view_scroll + 1) {
-                                                            g_current_section = SEC_VOLUMES;
-                                                        } else if (py >= g_sec_start[SEC_MEMORY] - g_view_scroll + 1 && py <= g_sec_end[SEC_MEMORY] - g_view_scroll + 1) {
-                                                            g_current_section = SEC_MEMORY;
-                                                        } else if (py >= g_sec_start[SEC_CPU_CORES] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_CORES] - g_view_scroll + 1) {
-                                                            g_current_section = SEC_CPU_CORES;
-                                                        } else if (py >= g_sec_start[SEC_CPU_GRAPH] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_GRAPH] - g_view_scroll + 1) {
-                                                            g_current_section = SEC_CPU_GRAPH;
-                                                        } else if (py >= g_sec_start[SEC_PROC] - g_view_scroll + 1) {
-                                                            g_current_section = SEC_PROC;
+                                                        } else {
+                                                            int row_idx = py - (g_sec_start[SEC_NET_PROC] - g_view_scroll + 4);
+                                                            if (row_idx >= 0) {
+                                                                netmon_select_index(g_net_proc_scroll + row_idx);
+                                                            }
                                                         }
                                                     }
-                                                    break;
+                                                } else {
+                                                    // Click on Left pane
+                                                    int bt_hdr_row = g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 2;
+                                                    if (py == bt_hdr_row) {
+                                                        g_current_section = SEC_BT_DEVICES;
+                                                        int type_w = 10, stat_w = 10, sig_w = 13, addr_w = 17;
+                                                        int name_w = cur_left_w - (2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w);
+                                                        if (name_w < 20) name_w = 20;
+
+                                                        int b_name_end = 2 + name_w;
+                                                        int b_type_end = b_name_end + 1 + type_w;
+                                                        int b_stat_end = b_type_end + 1 + stat_w;
+                                                        int b_sig_end  = b_stat_end + 1 + sig_w;
+                                                        int b_addr_end = b_sig_end + 1 + addr_w;
+
+                                                        if (px >= 2 && px <= b_name_end) {
+                                                            bluetooth_set_sort(BT_SORT_NAME);
+                                                        } else if (px > b_name_end && px <= b_type_end) {
+                                                            bluetooth_set_sort(BT_SORT_TYPE);
+                                                        } else if (px > b_type_end && px <= b_stat_end) {
+                                                            bluetooth_set_sort(BT_SORT_STATUS);
+                                                        } else if (px > b_stat_end && px <= b_sig_end) {
+                                                            bluetooth_set_sort(BT_SORT_RSSI);
+                                                        } else if (px > b_sig_end && px <= b_addr_end) {
+                                                            bluetooth_set_sort(BT_SORT_ADDR);
+                                                        }
+                                                    } else if (py >= g_sec_start[SEC_VOLUMES] - g_view_scroll + 1 && py <= g_sec_end[SEC_VOLUMES] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_VOLUMES;
+                                                    } else if (py >= g_sec_start[SEC_MEMORY] - g_view_scroll + 1 && py <= g_sec_end[SEC_MEMORY] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_MEMORY;
+                                                    } else if (py >= g_sec_start[SEC_CPU_CORES] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_CORES] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_CPU_CORES;
+                                                    } else if (py >= g_sec_start[SEC_CPU_GRAPH] - g_view_scroll + 1 && py <= g_sec_end[SEC_CPU_GRAPH] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_CPU_GRAPH;
+                                                    } else if (py >= g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_BT_DEVICES;
+                                                        int row_idx = py - (g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 4);
+                                                        if (row_idx >= 0) {
+                                                            bluetooth_select_index(g_bt_scroll + row_idx);
+                                                        }
+                                                    }
                                                 }
+                                                break;
                                             }
                                         }
-                                    } else {
-                                        if (g_show_hint) {
-                                            g_show_hint = false;
-                                            break;
-                                        }
+                                    }
+                                } else {
+                                    if (g_show_hint) {
+                                        g_show_hint = false;
+                                        break;
                                     }
                                 }
                             }
@@ -1814,12 +1695,11 @@ int main(int argc, char **argv) {
             pthread_join(g_net_thread, NULL);
         }
         netmon_cleanup();
+        bluetooth_cleanup();
 
         restore_terminal();
         free_volumes(prevVols, prevVolCount);
         free(g_prev_cpu_ticks);
-        free(g_prev_procs);
-        free(g_filtered_procs);
     }
     return 0;
 }
