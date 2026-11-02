@@ -340,9 +340,9 @@ static const char *color_for_type(const char *t) {
 }
 
 static void format_bt_col_hdr(char *out, size_t out_len, const char *title, bool is_sorted, const char *ind, int width, bool align_right, bool is_active) {
-    char raw[64];
+    char raw[256];
     if (is_sorted) {
-        snprintf(raw, sizeof(raw), "%s%s", title, ind);
+        snprintf(raw, sizeof(raw), "%s %s", title, ind);
     } else {
         snprintf(raw, sizeof(raw), "%s", title);
     }
@@ -400,16 +400,16 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
     int line_idx = 0;
     const char *ind = g_sort_descending ? "▼" : "▲";
 
-    // Column widths: Name(var) Type(10) Status(10) Signal(13) Address(17)
+    // Column widths: Name(var) Type(10) Status(10) Signal(14) Address(17)
     int type_w   = 10;
     int stat_w   = 10;
-    int sig_w    = 13;
+    int sig_w    = 14;
     int addr_w   = 17;
     int fixed    = 2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w;
     int name_w   = width - fixed;
-    if (name_w < 20) name_w = 20;
+    if (name_w < 16) name_w = 16;
 
-    char h_name[64], h_type[64], h_stat[64], h_sig[64], h_addr[64];
+    char h_name[512], h_type[64], h_stat[64], h_sig[64], h_addr[64];
     format_bt_col_hdr(h_name, sizeof(h_name), "DEVICE NAME", g_sort_by == BT_SORT_NAME, ind, name_w, false, is_active);
     format_bt_col_hdr(h_type, sizeof(h_type), "TYPE", g_sort_by == BT_SORT_TYPE, ind, type_w, false, is_active);
     format_bt_col_hdr(h_stat, sizeof(h_stat), "STATUS", g_sort_by == BT_SORT_STATUS, ind, stat_w, false, is_active);
@@ -418,14 +418,17 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
 
     // Header row
     snprintf(lines[line_idx++], 1024,
-             "  %s %s %s %s %s",
-             h_name, h_type, h_stat, h_sig, h_addr);
+             "  %-*s %-*s %-*s %-*s %-*s",
+             name_w, h_name,
+             type_w, h_type,
+             stat_w, h_stat,
+             sig_w,  h_sig,
+             addr_w, h_addr);
 
-    // Separator line matching left pane width
-    int sep_w = width > 82 ? width - 4 : 76;
+    // Separator line matching width
     char sep[512] = {0};
     int soff = snprintf(sep, sizeof(sep), "  ");
-    for (int i = 0; i < sep_w && soff < (int)sizeof(sep) - 4; i++) {
+    for (int i = 2; i < width && soff < (int)sizeof(sep) - 4; i++) {
         soff += snprintf(sep + soff, sizeof(sep) - soff, "─");
     }
     snprintf(lines[line_idx++], 1024, "%s%s\033[0m", is_active ? "\033[1;36m" : "\033[0;37m", sep);
@@ -435,7 +438,7 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
     } else if (g_device_count == 0) {
         snprintf(lines[line_idx++], 1024, "  \033[38;5;245mScanning for Bluetooth devices...\033[0m");
     } else {
-        int visible = max_lines - 3;
+        int visible = max_lines - 2;
         if (visible < 1) visible = 1;
 
         for (int i = 0; i < visible; i++) {
@@ -447,42 +450,42 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                 const char *bg = is_sel ? CLR_SEL_BG : "";
                 const char *rst = is_sel ? ("\033[0m" CLR_SEL_BG) : "\033[0m";
 
-                char disp_name[128];
+                char disp_name[256];
                 format_display_str(disp_name, sizeof(disp_name), d->name, name_w);
 
                 // Status formatting (exact 10 display columns)
                 char stat_str[64];
                 if (d->connected) {
-                    snprintf(stat_str, sizeof(stat_str), "%sCONNECTED %s", CLR_GREEN, rst);
+                    snprintf(stat_str, sizeof(stat_str), "%s%-*s%s", CLR_GREEN, stat_w, "CONNECTED", rst);
                 } else if (d->in_range) {
-                    snprintf(stat_str, sizeof(stat_str), "%sNEARBY    %s", CLR_YELLOW, rst);
+                    snprintf(stat_str, sizeof(stat_str), "%s%-*s%s", CLR_YELLOW, stat_w, "NEARBY", rst);
                 } else {
-                    snprintf(stat_str, sizeof(stat_str), "\033[38;5;244mPAIRED    %s", rst);
+                    snprintf(stat_str, sizeof(stat_str), "\033[38;5;244m%-*s%s", stat_w, "PAIRED", rst);
                 }
 
-                // Signal bar formatting (exact 13 display columns)
+                // Signal bar formatting (exact 14 display columns)
                 char sig_str[64];
                 if (d->connected) {
-                    snprintf(sig_str, sizeof(sig_str), "%s● Online     %s", CLR_GREEN, rst);
+                    snprintf(sig_str, sizeof(sig_str), "%s● Online      %s", CLR_GREEN, rst);
                 } else if (d->rssi < 0) {
                     if (d->rssi >= -55) {
-                        snprintf(sig_str, sizeof(sig_str), "%s████%s \033[38;5;245m%4ddBm%s ", CLR_GREEN, rst, d->rssi, rst);
+                        snprintf(sig_str, sizeof(sig_str), "%s████%s \033[38;5;245m%4ddBm   %s", CLR_GREEN, rst, d->rssi, rst);
                     } else if (d->rssi >= -70) {
-                        snprintf(sig_str, sizeof(sig_str), "%s███\033[38;5;240m░%s \033[38;5;245m%4ddBm%s ", CLR_GREEN, rst, d->rssi, rst);
+                        snprintf(sig_str, sizeof(sig_str), "%s███\033[38;5;240m░%s \033[38;5;245m%4ddBm   %s", CLR_GREEN, rst, d->rssi, rst);
                     } else if (d->rssi >= -82) {
-                        snprintf(sig_str, sizeof(sig_str), "%s██\033[38;5;240m░░%s \033[38;5;245m%4ddBm%s ", CLR_YELLOW, rst, d->rssi, rst);
+                        snprintf(sig_str, sizeof(sig_str), "%s██\033[38;5;240m░░%s \033[38;5;245m%4ddBm   %s", CLR_YELLOW, rst, d->rssi, rst);
                     } else {
-                        snprintf(sig_str, sizeof(sig_str), "%s█\033[38;5;240m░░░%s \033[38;5;245m%4ddBm%s ", CLR_RED, rst, d->rssi, rst);
+                        snprintf(sig_str, sizeof(sig_str), "%s█\033[38;5;240m░░░%s \033[38;5;245m%4ddBm   %s", CLR_RED, rst, d->rssi, rst);
                     }
                 } else {
-                    snprintf(sig_str, sizeof(sig_str), "\033[38;5;240m░░░░  ---   %s ", rst);
+                    snprintf(sig_str, sizeof(sig_str), "\033[38;5;240m░░░░  ---       %s", rst);
                 }
 
                 // Device Name color
                 const char *name_clr = is_sel ? "\033[1;37m" : (d->connected ? "\033[1;37m" : (d->in_range ? "\033[38;5;255m" : "\033[38;5;246m"));
 
                 snprintf(lines[line_idx++], 1024,
-                         "  %s%s%s%s %s%-*s%s %s%s\033[38;5;244m%-*s\033[0m",
+                         "  %s%s%s%s %s%-*s%s %s %s \033[38;5;244m%-*s\033[0m",
                          bg,
                          name_clr, disp_name, rst,
                          color_for_type(d->type), type_w, d->type, rst,
@@ -495,7 +498,7 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
         }
     }
 
-    snprintf(lines[line_idx++], 1024, "\033[0;37m%s\033[0m", sep);
+    // No bottom separator line for bluetooth: extends to height of window!
 
     pthread_mutex_unlock(&g_bt_mutex);
     return line_idx;

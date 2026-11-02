@@ -1095,9 +1095,9 @@ int netmon_render_chart_lines(char lines[7][1024], int width) {
 }
 
 static void format_col_hdr(char *out, size_t out_len, const char *title, bool is_sorted, const char *ind, int width, bool align_right, bool is_active) {
-    char raw[64];
+    char raw[256];
     if (is_sorted) {
-        snprintf(raw, sizeof(raw), "%s%s", title, ind);
+        snprintf(raw, sizeof(raw), "%s %s", title, ind);
     } else {
         snprintf(raw, sizeof(raw), "%s", title);
     }
@@ -1127,11 +1127,11 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
     int line_idx = 0;
     const char *ind = g_sort_descending ? "▼" : "▲";
 
-    // Column widths fitting width cleanly
+    // Column widths fitting width cleanly (down_w & up_w = 10 to fit 999.9 KB/s without shifting)
     int pid_w   = 6;
     int conn_w  = 4;
-    int down_w  = 9;
-    int up_w    = 9;
+    int down_w  = 10;
+    int up_w    = 10;
     int rx_w    = 8;
     int tx_w    = 8;
     int meter_w = 8;
@@ -1139,7 +1139,7 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
     int name_w  = width - fixed;
     if (name_w < 14) name_w = 14;
 
-    char h_pid[64], h_name[64], h_conn[64], h_down[64], h_up[64], h_rx[64], h_tx[64];
+    char h_pid[64], h_name[512], h_conn[64], h_down[64], h_up[64], h_rx[64], h_tx[64];
     format_col_hdr(h_pid, sizeof(h_pid), "PID", g_sort_by == NET_SORT_PID, ind, pid_w, false, is_active);
     format_col_hdr(h_name, sizeof(h_name), "PROCESS", g_sort_by == NET_SORT_NAME, ind, name_w, false, is_active);
     format_col_hdr(h_conn, sizeof(h_conn), "CONN", g_sort_by == NET_SORT_CONNS, ind, conn_w, true, is_active);
