@@ -400,9 +400,9 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
     int line_idx = 0;
     const char *ind = g_sort_descending ? "▼" : "▲";
 
-    // Column widths: Name(var) Type(10) Status(10) Signal(14) Address(17)
+    // Column widths: Name(var) Type(10) Status(11) Signal(14) Address(17)
     int type_w   = 10;
-    int stat_w   = 10;
+    int stat_w   = 11;
     int sig_w    = 14;
     int addr_w   = 17;
     int fixed    = 2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w;
@@ -465,9 +465,7 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
 
                 // Signal bar formatting (exact 14 display columns)
                 char sig_str[64];
-                if (d->connected) {
-                    snprintf(sig_str, sizeof(sig_str), "%s● Online      %s", CLR_GREEN, rst);
-                } else if (d->rssi < 0) {
+                if (d->rssi < 0) {
                     if (d->rssi >= -55) {
                         snprintf(sig_str, sizeof(sig_str), "%s████%s \033[38;5;245m%4ddBm  %s", CLR_GREEN, rst, d->rssi, rst);
                     } else if (d->rssi >= -70) {

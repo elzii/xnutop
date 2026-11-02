@@ -15,6 +15,8 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <net/if_media.h>
+#include <sys/ioctl.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -600,15 +602,39 @@ void netmon_cleanup(void) {
     // nothing dynamically allocated to cleanup
 }
 
+static bool is_interface_active(int sock, const char *ifname) {
+    if (!ifname || !ifname[0]) return false;
+    struct ifmediareq ifmr;
+    memset(&ifmr, 0, sizeof(ifmr));
+    strncpy(ifmr.ifm_name, ifname, sizeof(ifmr.ifm_name) - 1);
+    if (sock >= 0 && ioctl(sock, SIOCGIFMEDIA, &ifmr) == 0) {
+        if ((ifmr.ifm_status & IFM_AVALID) && !(ifmr.ifm_status & IFM_ACTIVE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int compare_net_interfaces(const void *a, const void *b) {
+    const NetInterfaceRecord *ia = (const NetInterfaceRecord *)a;
+    const NetInterfaceRecord *ib = (const NetInterfaceRecord *)b;
+    return strcmp(ia->name, ib->name);
+}
+
 static void poll_interface_stats(void) {
     struct ifaddrs *ifap = NULL;
     if (getifaddrs(&ifap) != 0 || !ifap) return;
 
+    int media_sock = socket(AF_INET, SOCK_DGRAM, 0);
     double now = get_time_sec();
+
+    bool seen[MAX_NET_IFS] = {false};
+    bool added_any = false;
 
     for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
         if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK) continue;
-        if (!(ifa->ifa_flags & IFF_UP)) continue;
+        if (!(ifa->ifa_flags & IFF_UP) || !(ifa->ifa_flags & IFF_RUNNING)) continue;
+        if (!is_interface_active(media_sock, ifa->ifa_name)) continue;
 
         struct if_data *ifd = (struct if_data *)ifa->ifa_data;
         if (!ifd) continue;
@@ -624,12 +650,11 @@ static void poll_interface_stats(void) {
             idx = g_if_count++;
             memset(&g_interfaces[idx], 0, sizeof(NetInterfaceRecord));
             snprintf(g_interfaces[idx].name, sizeof(g_interfaces[idx].name), "%s", ifa->ifa_name);
-            if (strcmp(ifa->ifa_name, "en0") == 0) {
-                g_current_if_idx = idx;
-            }
+            added_any = true;
         }
         if (idx == -1) continue;
 
+        seen[idx] = true;
         NetInterfaceRecord *rec = &g_interfaces[idx];
         rec->active = true;
         uint64_t rx = ifd->ifi_ibytes;
@@ -667,7 +692,48 @@ static void poll_interface_stats(void) {
             }
         }
     }
+    if (media_sock >= 0) close(media_sock);
     freeifaddrs(ifap);
+
+    char current_name[32] = {0};
+    if (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) {
+        snprintf(current_name, sizeof(current_name), "%s", g_interfaces[g_current_if_idx].name);
+    }
+    int write_i = 0;
+    for (int i = 0; i < g_if_count; i++) {
+        if (seen[i]) {
+            if (write_i != i) {
+                g_interfaces[write_i] = g_interfaces[i];
+            }
+            write_i++;
+        }
+    }
+    bool count_changed = (write_i != g_if_count);
+    g_if_count = write_i;
+
+    if (added_any || count_changed) {
+        qsort(g_interfaces, (size_t)g_if_count, sizeof(NetInterfaceRecord), compare_net_interfaces);
+    }
+
+    int new_sel = -1;
+    for (int i = 0; i < g_if_count; i++) {
+        if (current_name[0] && strcmp(g_interfaces[i].name, current_name) == 0) {
+            new_sel = i;
+            break;
+        }
+    }
+    if (new_sel != -1) {
+        g_current_if_idx = new_sel;
+    } else {
+        int en0_idx = 0;
+        for (int i = 0; i < g_if_count; i++) {
+            if (strcmp(g_interfaces[i].name, "en0") == 0) {
+                en0_idx = i;
+                break;
+            }
+        }
+        g_current_if_idx = en0_idx;
+    }
 }
 
 void netmon_next_interface(void) {

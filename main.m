@@ -639,10 +639,10 @@ static void collect_cpu_gpu(CpuGpuSnapshot *cg, uint64_t mem_used, uint64_t mem_
     if (kr == KERN_SUCCESS && cpus > 0) {
         processor_cpu_load_info_t curr = (processor_cpu_load_info_t)cpu_info;
         for (natural_t i = 0; i < (natural_t)num_cores && i < cpus; i++) {
-            if (i < (natural_t)cg->perf_cores) {
-                cg->cores[i].type_name = "PERFORMANCE";
-            } else if (cg->eff_cores > 0 && i < (natural_t)(cg->perf_cores + cg->eff_cores)) {
+            if (cg->eff_cores > 0 && i < (natural_t)cg->eff_cores) {
                 cg->cores[i].type_name = "EFFICIENCY";
+            } else if (i < (natural_t)(cg->eff_cores + cg->perf_cores)) {
+                cg->cores[i].type_name = "PERFORMANCE";
             } else {
                 cg->cores[i].type_name = "STANDARD";
             }
@@ -1044,28 +1044,110 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
     }
 }
 
-static void draw_hint_box(int sepWidth) {
-    char border[512] = {0};
-    int off = snprintf(border, sizeof(border), "  \033[1;36m┌── Memory Breakdown Guide ('?' to hide) ");
-    for (int i = 41; i < sepWidth && off < (int)sizeof(border) - 16; i++) {
-        off += snprintf(border + off, sizeof(border) - off, "─");
-    }
-    snprintf(border + off, sizeof(border) - off, "┐\033[0m");
-    buf_left_line("%s", border);
+static void format_modal_row(char *out, size_t out_len, const char *content, int box_w) {
+    int inner_w = box_w - 2;
+    int content_w = term_display_width(content);
+    int pad = inner_w - content_w;
+    if (pad < 0) pad = 0;
+    snprintf(out, out_len, "\033[1;36m│\033[0m%s%*s\033[1;36m│\033[0m", content, pad, "");
+}
 
-    buf_left_line("  \033[1;36m│\033[0m \033[1;37m• AVAILABLE:\033[0m \033[38;5;250mMemory ready for apps without disk paging.       \033[1;36m│\033[0m");
-    buf_left_line("  \033[1;36m│\033[0m   \033[38;5;245mFormula: AVAILABLE = FREE + CACHED                           \033[1;36m│\033[0m");
-    buf_left_line("  \033[1;36m│\033[0m \033[1;37m• CACHED:   \033[0m \033[38;5;250mFiles and purgeable data kept in RAM for speed.  \033[1;36m│\033[0m");
-    buf_left_line("  \033[1;36m│\033[0m   \033[38;5;245mmacOS frees this instantaneously when apps need memory.      \033[1;36m│\033[0m");
-    buf_left_line("  \033[1;36m│\033[0m \033[1;37m• FREE:     \033[0m \033[38;5;250mCompletely unallocated RAM with no data stored.  \033[1;36m│\033[0m");
-    buf_left_line("  \033[1;36m│\033[0m   \033[38;5;245mmacOS keeps this low (unused RAM is wasted RAM).             \033[1;36m│\033[0m");
+static int build_help_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
+    int idx = 0;
 
-    off = snprintf(border, sizeof(border), "  \033[1;36m└");
-    for (int i = 1; i < sepWidth && off < (int)sizeof(border) - 16; i++) {
-        off += snprintf(border + off, sizeof(border) - off, "─");
+    char top[512] = {0};
+    int toff = snprintf(top, sizeof(top), "\033[1;36m╭── 💡 XNUTOP HELP & SYSTEM REFERENCE ");
+    int used_w = term_display_width("╭── 💡 XNUTOP HELP & SYSTEM REFERENCE ");
+    for (int i = used_w; i < box_w - 1 && toff < (int)sizeof(top) - 10; i++) {
+        toff += snprintf(top + toff, sizeof(top) - toff, "─");
     }
-    snprintf(border + off, sizeof(border) - off, "┘\033[0m");
-    buf_left_line("%s", border);
+    snprintf(top + toff, sizeof(top) - toff, "╮\033[0m");
+    snprintf(lines[idx++], LINE_BUFFER_LEN, "%s", top);
+
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "  \033[1;36m🧠 MEMORY BREAKDOWN GUIDE ('?' to toggle)\033[0m", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;37m• AVAILABLE\033[0m : Memory ready for apps without disk paging.", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "                 \033[38;5;244mFormula: AVAILABLE = FREE + CACHED\033[0m", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;37m• CACHED\033[0m    : Purgeable caches & files kept in RAM for speed.", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "                 \033[38;5;244mmacOS frees this immediately when apps request memory.\033[0m", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;37m• FREE\033[0m      : Completely unallocated memory with no data stored.", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "                 \033[38;5;244mmacOS keeps this minimal (unused RAM is wasted RAM).\033[0m", box_w);
+
+    char div[512] = {0};
+    int doff = snprintf(div, sizeof(div), "\033[1;36m├");
+    for (int i = 1; i < box_w - 1 && doff < (int)sizeof(div) - 10; i++) {
+        doff += snprintf(div + doff, sizeof(div) - doff, "─");
+    }
+    snprintf(div + doff, sizeof(div) - doff, "┤\033[0m");
+    snprintf(lines[idx++], LINE_BUFFER_LEN, "%s", div);
+
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "  \033[1;36m⌨️  NAVIGATION & SHORTCUT KEYS\033[0m", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Tab / Shift+Tab]\033[0m  Hop section forward / backward", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[← / →]\033[0m            Cycle active network interface / Switch pane", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[↑ / ↓]\033[0m            Select & scroll table rows (PROC / NET / BT)", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[s] / [r]\033[0m          Cycle sort column / Reverse sort direction (▲ / ▼)", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[c / m / p / n]\033[0m    Quick sort: CPU/Conn (c), Mem (m), PID/Type (p), Name", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Enter]\033[0m            Toggle network process socket drawer", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[t]\033[0m                Toggle session bandwidth totals vs lifetime totals", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[?] / [q]\033[0m          Toggle this help popup / Quit xnutop", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "", box_w);
+    format_modal_row(lines[idx++], LINE_BUFFER_LEN, "        \033[1;37mPress \033[1;33m'?'\033[1;37m, \033[1;33m[Esc]\033[1;37m, or click anywhere to close this popup\033[0m", box_w);
+
+    char bot[512] = {0};
+    int boff = snprintf(bot, sizeof(bot), "\033[1;36m╰");
+    for (int i = 1; i < box_w - 1 && boff < (int)sizeof(bot) - 10; i++) {
+        boff += snprintf(bot + boff, sizeof(bot) - boff, "─");
+    }
+    snprintf(bot + boff, sizeof(bot) - boff, "╯\033[0m");
+    snprintf(lines[idx++], LINE_BUFFER_LEN, "%s", bot);
+
+    return idx;
+}
+
+static void get_slice_dimmed(const char *src, int start_col, int target_w, char *out, size_t out_len) {
+    if (target_w <= 0 || !out || out_len == 0) {
+        if (out && out_len > 0) out[0] = '\0';
+        return;
+    }
+    char text[LINE_BUFFER_LEN];
+    int t_i = 0;
+    int col = 0;
+    const unsigned char *s = (const unsigned char *)src;
+
+    while (*s && col < start_col + target_w) {
+        if (*s == '\033') {
+            s++;
+            if (*s == '[') {
+                s++;
+                while (*s && !((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z'))) s++;
+                if (*s) s++;
+            }
+            continue;
+        }
+        int char_len = 1, char_w = 1;
+        unsigned char c = *s;
+        if (c < 0x80) { char_len = 1; char_w = 1; }
+        else if ((c & 0xE0) == 0xC0) { char_len = s[1] ? 2 : 1; char_w = 1; }
+        else if ((c & 0xF0) == 0xE0) { char_len = (s[1] && s[2]) ? 3 : 1; char_w = 1; }
+        else if ((c & 0xF8) == 0xF0) { char_len = (s[1] && s[2] && s[3]) ? 4 : 1; char_w = 2; }
+
+        if (col >= start_col && col + char_w <= start_col + target_w) {
+            for (int k = 0; k < char_len && s[k] && t_i < (int)sizeof(text) - 1; k++) {
+                text[t_i++] = s[k];
+            }
+        } else if (col >= start_col && col < start_col + target_w) {
+            if (t_i < (int)sizeof(text) - 1) text[t_i++] = ' ';
+        }
+        col += char_w;
+        s += char_len;
+    }
+    while (col < start_col + target_w && t_i < (int)sizeof(text) - 1) {
+        if (col >= start_col) {
+            text[t_i++] = ' ';
+        }
+        col++;
+    }
+    text[t_i] = '\0';
+    snprintf(out, out_len, "\033[38;5;238m%s\033[0m", text);
 }
 
 static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVols, NSUInteger prevVolCount,
@@ -1161,9 +1243,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     }
     buf_left_line("  \033[0;37m%s\033[0m", sepLeftStr);
 
-    if (g_show_hint) {
-        draw_hint_box(sepLeftWidth);
-    }
+
     g_sec_end[SEC_MEMORY] = g_left_line_count - 1;
     buf_left_line("");
 
@@ -1536,10 +1616,40 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         // Move cursor to home (row 1, col 1)
         fputs("\033[H", stdout);
 
+        char modal_lines[32][LINE_BUFFER_LEN];
+        int modal_count = 0;
+        int box_w = (cols >= 82) ? 78 : (cols > 10 ? cols - 4 : cols);
+        int pad_x = (cols - box_w) / 2;
+        int pad_y = 0;
+        if (g_show_hint) {
+            modal_count = build_help_modal(modal_lines, box_w);
+            pad_y = (visible_height - modal_count) / 2;
+            if (pad_y < 0) pad_y = 0;
+            if (pad_x < 0) pad_x = 0;
+        }
+
         for (int r = 0; r < visible_height; r++) {
             int line_idx = g_view_scroll + r;
-            if (line_idx < g_total_render_lines) {
-                fputs(g_render_lines[line_idx], stdout);
+            const char *src_line = (line_idx < g_total_render_lines) ? g_render_lines[line_idx] : "";
+
+            if (g_show_hint) {
+                if (r >= pad_y && r < pad_y + modal_count) {
+                    int k = r - pad_y;
+                    char left_dim[LINE_BUFFER_LEN];
+                    char right_dim[LINE_BUFFER_LEN];
+                    get_slice_dimmed(src_line, 0, pad_x, left_dim, sizeof(left_dim));
+                    int right_start = pad_x + box_w;
+                    int right_w = cols - right_start;
+                    if (right_w < 0) right_w = 0;
+                    get_slice_dimmed(src_line, right_start, right_w, right_dim, sizeof(right_dim));
+                    printf("%s%s%s", left_dim, modal_lines[k], right_dim);
+                } else {
+                    char full_dim[LINE_BUFFER_LEN];
+                    get_slice_dimmed(src_line, 0, cols, full_dim, sizeof(full_dim));
+                    fputs(full_dim, stdout);
+                }
+            } else {
+                fputs(src_line, stdout);
             }
             // Clear line to edge and move to next row
             fputs("\033[K\n", stdout);
@@ -1549,7 +1659,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         printf("\033[%d;1H", rows);
         printf("\x1b[48;5;235m\x1b[1m");
         if (g_show_hint) {
-            printf("\x1b[1;37m  [?] Help: \x1b[38;5;255mAVAILABLE = FREE + CACHED | [←/→] IF/Panes | [Tab] Section | [Enter] Sockets | [s] Sort | [r] Rev Sort | [t] Totals | [?] Hide");
+            printf("\x1b[1;36m  💡 Help Active: \x1b[38;5;255mPress \x1b[1;33m'?'\x1b[38;5;255m, \x1b[1;33m[Esc]\x1b[38;5;255m, or click anywhere to close help overlay");
         } else {
             printf("\x1b[1;37m  Tip: \x1b[38;5;255m[Tab/Shift+Tab] Hop Section | [←/→] IF/Panes | [↑/↓] Select | [s] Sort | [r] Rev Sort | [Enter] Sockets | [?] Help | [q] Quit");
         }
@@ -1557,8 +1667,19 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         fflush(stdout);
     } else {
         // In --once mode, print all lines to stdout normally
-        for (int i = 0; i < g_total_render_lines; i++) {
-            printf("%s\n", g_render_lines[i]);
+        if (g_show_hint) {
+            char modal_lines[32][LINE_BUFFER_LEN];
+            int box_w = (cols >= 82) ? 78 : (cols > 10 ? cols - 4 : cols);
+            int pad_x = (cols - box_w) / 2;
+            if (pad_x < 0) pad_x = 0;
+            int modal_count = build_help_modal(modal_lines, box_w);
+            for (int i = 0; i < modal_count; i++) {
+                printf("%*s%s\n", pad_x, "", modal_lines[i]);
+            }
+        } else {
+            for (int i = 0; i < g_total_render_lines; i++) {
+                printf("%s\n", g_render_lines[i]);
+            }
         }
         printf("\n  Tip: [Tab/Shift+Tab] Hop Section | [←/→] IF/Panes | [↑/↓] Select | [s] Sort | [r] Rev Sort | [Enter] Sockets | [?] Help | [q] Quit\n");
         fflush(stdout);
@@ -1771,6 +1892,21 @@ int main(int argc, char **argv) {
                     char ch = 0;
                     if (read(STDIN_FILENO, &ch, 1) == 1) {
                         need_redraw = true;
+                        if (g_show_hint) {
+                            if (ch == 'q' || ch == 'Q' || ch == 3) {
+                                g_running = 0;
+                            } else {
+                                g_show_hint = false;
+                                if (ch == 27) {
+                                    struct pollfd pfd_esc = { STDIN_FILENO, POLLIN, 0 };
+                                    while (poll(&pfd_esc, 1, 20) > 0) {
+                                        char tmp[64];
+                                        if (read(STDIN_FILENO, tmp, sizeof(tmp)) <= 0) break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if (ch == 'q' || ch == 'Q' || ch == 3) {
                             g_running = 0;
                         } else if (ch == '\t') { // Tab
@@ -1974,7 +2110,7 @@ int main(int argc, char **argv) {
                                                     if (py == bt_hdr_row) {
                                                         int right_w = cols - (cur_left_w + 3);
                                                         int rx = px - (cur_left_w + 3);
-                                                        int type_w = 10, stat_w = 10, sig_w = 14, addr_w = 17;
+                                                        int type_w = 10, stat_w = 11, sig_w = 14, addr_w = 17;
                                                         int name_w = right_w - (2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w);
                                                         if (name_w < 16) name_w = 16;
                                                         int b_name_end = 2 + name_w;
