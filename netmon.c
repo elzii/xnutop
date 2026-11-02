@@ -126,6 +126,7 @@ typedef struct {
 static NetInterfaceRecord g_interfaces[MAX_NET_IFS];
 static int g_if_count = 0;
 static int g_current_if_idx = 0;
+static bool g_user_selected_if = false;
 
 static double get_time_sec(void) {
     struct timeval tv;
@@ -715,15 +716,15 @@ static void poll_interface_stats(void) {
         qsort(g_interfaces, (size_t)g_if_count, sizeof(NetInterfaceRecord), compare_net_interfaces);
     }
 
-    int new_sel = -1;
-    for (int i = 0; i < g_if_count; i++) {
-        if (current_name[0] && strcmp(g_interfaces[i].name, current_name) == 0) {
-            new_sel = i;
-            break;
+    if (g_user_selected_if && current_name[0]) {
+        int new_sel = -1;
+        for (int i = 0; i < g_if_count; i++) {
+            if (strcmp(g_interfaces[i].name, current_name) == 0) {
+                new_sel = i;
+                break;
+            }
         }
-    }
-    if (new_sel != -1) {
-        g_current_if_idx = new_sel;
+        if (new_sel != -1) g_current_if_idx = new_sel;
     } else {
         int en0_idx = 0;
         for (int i = 0; i < g_if_count; i++) {
@@ -739,6 +740,7 @@ static void poll_interface_stats(void) {
 void netmon_next_interface(void) {
     pthread_mutex_lock(&g_mutex);
     if (g_if_count > 0) {
+        g_user_selected_if = true;
         g_current_if_idx = (g_current_if_idx + 1) % g_if_count;
     }
     pthread_mutex_unlock(&g_mutex);
@@ -747,6 +749,7 @@ void netmon_next_interface(void) {
 void netmon_prev_interface(void) {
     pthread_mutex_lock(&g_mutex);
     if (g_if_count > 0) {
+        g_user_selected_if = true;
         g_current_if_idx = (g_current_if_idx + g_if_count - 1) % g_if_count;
     }
     pthread_mutex_unlock(&g_mutex);
