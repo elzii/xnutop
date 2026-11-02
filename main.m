@@ -892,6 +892,7 @@ static void buf_right_line(const char *fmt, ...) {
 
 static void pad_line_to_width(char *line, size_t maxlen, int target_width) {
     int cur_w = term_display_width(line);
+    if (cur_w == target_width) return;
     if (cur_w < target_width) {
         int off = (int)strlen(line);
         int needed = target_width - cur_w;
@@ -899,7 +900,50 @@ static void pad_line_to_width(char *line, size_t maxlen, int target_width) {
             line[off++] = ' ';
         }
         line[off] = '\0';
+        return;
     }
+    // cur_w > target_width: safely truncate at target_width
+    char tmp[LINE_BUFFER_LEN];
+    const unsigned char *s = (const unsigned char *)line;
+    int out_i = 0;
+    int w = 0;
+    while (*s && out_i < (int)sizeof(tmp) - 10) {
+        if (*s == '\033') {
+            tmp[out_i++] = *s++;
+            if (*s == '[') {
+                tmp[out_i++] = *s++;
+                while (*s && !((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z'))) {
+                    if (out_i < (int)sizeof(tmp) - 10) tmp[out_i++] = *s;
+                    s++;
+                }
+                if (*s && out_i < (int)sizeof(tmp) - 10) tmp[out_i++] = *s++;
+            }
+            continue;
+        }
+        int char_len = 1, char_w = 1;
+        unsigned char c = *s;
+        if (c < 0x80) { char_len = 1; char_w = 1; }
+        else if ((c & 0xE0) == 0xC0) { char_len = s[1] ? 2 : 1; char_w = 1; }
+        else if ((c & 0xF0) == 0xE0) { char_len = (s[1] && s[2]) ? 3 : 1; char_w = 1; }
+        else if ((c & 0xF8) == 0xF0) { char_len = (s[1] && s[2] && s[3]) ? 4 : 1; char_w = 2; }
+
+        if (w + char_w > target_width) break;
+        for (int k = 0; k < char_len && s[k]; k++) {
+            tmp[out_i++] = s[k];
+        }
+        s += char_len;
+        w += char_w;
+    }
+    while (w < target_width && out_i < (int)sizeof(tmp) - 10) {
+        tmp[out_i++] = ' ';
+        w++;
+    }
+    tmp[out_i++] = '\033';
+    tmp[out_i++] = '[';
+    tmp[out_i++] = '0';
+    tmp[out_i++] = 'm';
+    tmp[out_i] = '\0';
+    snprintf(line, maxlen, "%s", tmp);
 }
 
 static const int kLeftMask[5]  = { 0, 0x40, 0x44, 0x46, 0x47 };
@@ -1231,10 +1275,10 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     char pidHdr[32], nameHdr[64], cpuHdr[32], memHdr[32], memBytesHdr[32];
 
     int pid_col_w   = 6;
-    int cpu_col_w   = 8;
-    int mem_col_w   = 8;
+    int cpu_col_w   = 7;
+    int mem_col_w   = 7;
     int bytes_col_w = 11;
-    int fixed_proc  = 2 + pid_col_w + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w;
+    int fixed_proc  = 2 + pid_col_w + 1 + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w;
     int name_col_w  = left_w - fixed_proc;
     if (name_col_w < 16) name_col_w = 16;
 
@@ -1249,11 +1293,11 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         snprintf(nameHdr, sizeof(nameHdr), "%-*s", name_col_w, "NAME");
     }
 
-    if (g_proc_sort_col == 0) snprintf(cpuHdr, sizeof(cpuHdr), "  CPU%s %s", "%", ind);
-    else                      snprintf(cpuHdr, sizeof(cpuHdr), "    CPU%s", "%");
+    if (g_proc_sort_col == 0) snprintf(cpuHdr, sizeof(cpuHdr), " CPU%% %s", ind);
+    else                      snprintf(cpuHdr, sizeof(cpuHdr), "   CPU%%");
 
-    if (g_proc_sort_col == 1) snprintf(memHdr, sizeof(memHdr), "  MEM%s %s", "%", ind);
-    else                      snprintf(memHdr, sizeof(memHdr), "    MEM%s", "%");
+    if (g_proc_sort_col == 1) snprintf(memHdr, sizeof(memHdr), " MEM%% %s", ind);
+    else                      snprintf(memHdr, sizeof(memHdr), "   MEM%%");
 
     snprintf(memBytesHdr, sizeof(memBytesHdr), "%*s", bytes_col_w, "MEMORY");
 
@@ -1971,8 +2015,8 @@ int main(int argc, char **argv) {
                                                     g_current_section = SEC_PROC;
                                                     int proc_hdr_row = g_sec_start[SEC_PROC] - g_view_scroll + 2;
                                                     if (py == proc_hdr_row) {
-                                                        int pid_col_w = 6, cpu_col_w = 8, mem_col_w = 8, bytes_col_w = 11;
-                                                        int name_col_w = cur_left_w - (2 + pid_col_w + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w);
+                                                        int pid_col_w = 6, cpu_col_w = 7, mem_col_w = 7, bytes_col_w = 11;
+                                                        int name_col_w = cur_left_w - (2 + pid_col_w + 1 + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w);
                                                         if (name_col_w < 16) name_col_w = 16;
                                                         int p_pid_end  = 2 + pid_col_w;
                                                         int p_name_end = p_pid_end + 1 + name_col_w;

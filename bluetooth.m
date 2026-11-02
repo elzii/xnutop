@@ -469,16 +469,16 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                     snprintf(sig_str, sizeof(sig_str), "%s● Online      %s", CLR_GREEN, rst);
                 } else if (d->rssi < 0) {
                     if (d->rssi >= -55) {
-                        snprintf(sig_str, sizeof(sig_str), "%s████%s \033[38;5;245m%4ddBm   %s", CLR_GREEN, rst, d->rssi, rst);
+                        snprintf(sig_str, sizeof(sig_str), "%s████%s \033[38;5;245m%4ddBm  %s", CLR_GREEN, rst, d->rssi, rst);
                     } else if (d->rssi >= -70) {
-                        snprintf(sig_str, sizeof(sig_str), "%s███\033[38;5;240m░%s \033[38;5;245m%4ddBm   %s", CLR_GREEN, rst, d->rssi, rst);
+                        snprintf(sig_str, sizeof(sig_str), "%s███\033[38;5;240m░%s \033[38;5;245m%4ddBm  %s", CLR_GREEN, rst, d->rssi, rst);
                     } else if (d->rssi >= -82) {
-                        snprintf(sig_str, sizeof(sig_str), "%s██\033[38;5;240m░░%s \033[38;5;245m%4ddBm   %s", CLR_YELLOW, rst, d->rssi, rst);
+                        snprintf(sig_str, sizeof(sig_str), "%s██\033[38;5;240m░░%s \033[38;5;245m%4ddBm  %s", CLR_YELLOW, rst, d->rssi, rst);
                     } else {
-                        snprintf(sig_str, sizeof(sig_str), "%s█\033[38;5;240m░░░%s \033[38;5;245m%4ddBm   %s", CLR_RED, rst, d->rssi, rst);
+                        snprintf(sig_str, sizeof(sig_str), "%s█\033[38;5;240m░░░%s \033[38;5;245m%4ddBm  %s", CLR_RED, rst, d->rssi, rst);
                     }
                 } else {
-                    snprintf(sig_str, sizeof(sig_str), "\033[38;5;240m░░░░  ---       %s", rst);
+                    snprintf(sig_str, sizeof(sig_str), "\033[38;5;240m░░░░  ---     %s", rst);
                 }
 
                 // Device Name color
