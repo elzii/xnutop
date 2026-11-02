@@ -33,7 +33,7 @@
 
 /* Colors matching our dashboard theme */
 #define CLR_RESET       "\033[0m"
-#define CLR_BORDER      "\033[38;5;240m"
+#define CLR_BORDER      "\033[38;5;242m"
 #define CLR_MUTED       "\033[38;5;245m"
 #define CLR_BOLD_WHITE  "\033[1;37m"
 #define CLR_DIM_WHITE   "\033[0;37m"
@@ -600,11 +600,105 @@ void netmon_cleanup(void) {
     // nothing dynamically allocated to cleanup
 }
 
+static void poll_interface_stats(void) {
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap) return;
+
+    double now = get_time_sec();
+
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK) continue;
+        if (!(ifa->ifa_flags & IFF_UP)) continue;
+
+        struct if_data *ifd = (struct if_data *)ifa->ifa_data;
+        if (!ifd) continue;
+
+        int idx = -1;
+        for (int i = 0; i < g_if_count; i++) {
+            if (strcmp(g_interfaces[i].name, ifa->ifa_name) == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == -1 && g_if_count < MAX_NET_IFS) {
+            idx = g_if_count++;
+            memset(&g_interfaces[idx], 0, sizeof(NetInterfaceRecord));
+            snprintf(g_interfaces[idx].name, sizeof(g_interfaces[idx].name), "%s", ifa->ifa_name);
+            if (strcmp(ifa->ifa_name, "en0") == 0) {
+                g_current_if_idx = idx;
+            }
+        }
+        if (idx == -1) continue;
+
+        NetInterfaceRecord *rec = &g_interfaces[idx];
+        rec->active = true;
+        uint64_t rx = ifd->ifi_ibytes;
+        uint64_t tx = ifd->ifi_obytes;
+
+        if (!rec->has_baseline) {
+            rec->total_rx = rx;
+            rec->total_tx = tx;
+            rec->last_raw_rx = rx;
+            rec->last_raw_tx = tx;
+            rec->session_rx = 0;
+            rec->session_tx = 0;
+            rec->rate_rx = 0.0;
+            rec->rate_tx = 0.0;
+            rec->last_update = now;
+            rec->has_baseline = true;
+        } else {
+            double dt = now - rec->last_update;
+            if (dt > 0.05) {
+                if (rx >= rec->last_raw_rx) {
+                    uint64_t diff_rx = rx - rec->last_raw_rx;
+                    rec->rate_rx = (double)diff_rx / dt;
+                    rec->session_rx += diff_rx;
+                }
+                if (tx >= rec->last_raw_tx) {
+                    uint64_t diff_tx = tx - rec->last_raw_tx;
+                    rec->rate_tx = (double)diff_tx / dt;
+                    rec->session_tx += diff_tx;
+                }
+                rec->total_rx = rx;
+                rec->total_tx = tx;
+                rec->last_raw_rx = rx;
+                rec->last_raw_tx = tx;
+                rec->last_update = now;
+            }
+        }
+    }
+    freeifaddrs(ifap);
+}
+
+void netmon_next_interface(void) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_if_count > 0) {
+        g_current_if_idx = (g_current_if_idx + 1) % g_if_count;
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_prev_interface(void) {
+    pthread_mutex_lock(&g_mutex);
+    if (g_if_count > 0) {
+        g_current_if_idx = (g_current_if_idx + g_if_count - 1) % g_if_count;
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+const char *netmon_get_current_ifname(void) {
+    if (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) {
+        return g_interfaces[g_current_if_idx].name;
+    }
+    return "en0";
+}
+
 void netmon_poll(void) {
     pthread_mutex_lock(&g_mutex);
 
     poll_libproc_sockets();
     collect_nettop_bandwidth();
+    poll_interface_stats();
 
     size_t active_cnt = 0;
     double sum_down = 0.0, sum_up = 0.0;
@@ -629,8 +723,13 @@ void netmon_poll(void) {
 
     qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
 
-    g_history_rx[g_history_idx] = sum_down;
-    g_history_tx[g_history_idx] = sum_up;
+    double cur_rx = (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) ?
+                    g_interfaces[g_current_if_idx].rate_rx : sum_down;
+    double cur_tx = (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) ?
+                    g_interfaces[g_current_if_idx].rate_tx : sum_up;
+
+    g_history_rx[g_history_idx] = cur_rx;
+    g_history_tx[g_history_idx] = cur_tx;
     g_history_idx = (g_history_idx + 1) % NETMON_CHART_HISTORY_LEN;
     if (g_history_count < NETMON_CHART_HISTORY_LEN) g_history_count++;
 
@@ -741,21 +840,61 @@ NetSortColumn netmon_get_sort_col(void) { return g_sort_by; }
 bool netmon_get_sort_desc(void) { return g_sort_descending; }
 
 double netmon_get_curr_rx(void) {
+    if (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) {
+        return g_interfaces[g_current_if_idx].rate_rx;
+    }
     size_t last_idx = (g_history_idx + NETMON_CHART_HISTORY_LEN - 1) % NETMON_CHART_HISTORY_LEN;
     return g_history_rx[last_idx];
 }
 
 double netmon_get_curr_tx(void) {
+    if (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) {
+        return g_interfaces[g_current_if_idx].rate_tx;
+    }
     size_t last_idx = (g_history_idx + NETMON_CHART_HISTORY_LEN - 1) % NETMON_CHART_HISTORY_LEN;
     return g_history_tx[last_idx];
 }
 
 uint64_t netmon_get_disp_rx(void) {
+    if (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) {
+        return g_show_lifetime_totals ? g_interfaces[g_current_if_idx].total_rx : g_interfaces[g_current_if_idx].session_rx;
+    }
     return g_show_lifetime_totals ? g_lifetime_rx : g_session_rx;
 }
 
 uint64_t netmon_get_disp_tx(void) {
+    if (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) {
+        return g_show_lifetime_totals ? g_interfaces[g_current_if_idx].total_tx : g_interfaces[g_current_if_idx].session_tx;
+    }
     return g_show_lifetime_totals ? g_lifetime_tx : g_session_tx;
+}
+
+static void make_box_row(char *out, size_t out_len, const char *content, int content_display_w, int target_inner_w) {
+    int pad = target_inner_w - content_display_w;
+    if (pad < 0) pad = 0;
+    snprintf(out, out_len, "%s│ %s%*s │%s", CLR_BORDER, content, pad, "", CLR_RESET);
+}
+
+static void make_box_top(char *out, size_t out_len, const char *title, int title_display_w, const char *title_color, int target_inner_w) {
+    int dashes = target_inner_w - title_display_w - 2;
+    if (dashes < 0) dashes = 0;
+    char dash_buf[64] = {0};
+    int doff = 0;
+    for (int i = 0; i < dashes && doff < (int)sizeof(dash_buf) - 4; i++) {
+        doff += snprintf(dash_buf + doff, sizeof(dash_buf) - doff, "─");
+    }
+    snprintf(out, out_len, "%s╭─ %s%s%s %s%s─╮%s", CLR_BORDER, title_color, title, CLR_BORDER, dash_buf, CLR_BORDER, CLR_RESET);
+}
+
+static void make_box_bottom(char *out, size_t out_len, const char *title, int title_display_w, const char *title_color, int target_inner_w) {
+    int dashes = target_inner_w - title_display_w - 2;
+    if (dashes < 0) dashes = 0;
+    char dash_buf[64] = {0};
+    int doff = 0;
+    for (int i = 0; i < dashes && doff < (int)sizeof(dash_buf) - 4; i++) {
+        doff += snprintf(dash_buf + doff, sizeof(dash_buf) - doff, "─");
+    }
+    snprintf(out, out_len, "%s╰─ %s%s%s %s%s─╯%s", CLR_BORDER, title_color, title, CLR_BORDER, dash_buf, CLR_BORDER, CLR_RESET);
 }
 
 static void smooth_series(double *arr, int len, int passes) {
@@ -799,8 +938,9 @@ static void pad_to_width(char *line, size_t maxlen, int width) {
 int netmon_render_chart_lines(char lines[7][1024], int width) {
     pthread_mutex_lock(&g_mutex);
 
-    const int INFO_W = 32;
-    int graph_w = width - (INFO_W + 4);
+    const int BOX_INNER_W = 26;
+    const int BOX_TOTAL_W = BOX_INNER_W + 4; // 30
+    int graph_w = width - (BOX_TOTAL_W + 4);
     if (graph_w < 10) graph_w = 10;
 
     double curr_rx = netmon_get_curr_rx();
@@ -821,24 +961,31 @@ int netmon_render_chart_lines(char lines[7][1024], int width) {
     format_iec_bytes(up_tot, sizeof(up_tot), (double)disp_tx);
 
     char info_lines[7][256];
-    snprintf(info_lines[0], sizeof(info_lines[0]),
-             CLR_BORDER "╭─" CLR_RED "▲ upload" CLR_BORDER "─────────────────────╮" CLR_RESET);
-    snprintf(info_lines[1], sizeof(info_lines[1]),
-             CLR_BORDER "│ " CLR_RED "▲" CLR_RESET " %-10s " CLR_MUTED "%-15s" CLR_BORDER "│" CLR_RESET,
-             up_rate, up_bits);
-    snprintf(info_lines[2], sizeof(info_lines[2]),
-             CLR_BORDER "│ " CLR_MUTED "Total: " CLR_BOLD_WHITE "%-21s" CLR_BORDER "│" CLR_RESET,
-             up_tot);
-    snprintf(info_lines[3], sizeof(info_lines[3]),
-             CLR_BORDER "│                              │" CLR_RESET);
-    snprintf(info_lines[4], sizeof(info_lines[4]),
-             CLR_BORDER "│ " CLR_GREEN "▼" CLR_RESET " %-10s " CLR_MUTED "%-15s" CLR_BORDER "│" CLR_RESET,
-             down_rate, down_bits);
-    snprintf(info_lines[5], sizeof(info_lines[5]),
-             CLR_BORDER "│ " CLR_MUTED "Total: " CLR_BOLD_WHITE "%-21s" CLR_BORDER "│" CLR_RESET,
-             down_tot);
-    snprintf(info_lines[6], sizeof(info_lines[6]),
-             CLR_BORDER "╰─" CLR_GREEN "▼ download" CLR_BORDER "───────────────────╯" CLR_RESET);
+    make_box_top(info_lines[0], sizeof(info_lines[0]), "▲ upload", 8, CLR_RED, BOX_INNER_W);
+
+    char row1[128], raw1[128];
+    snprintf(row1, sizeof(row1), "%s▲%s %-9s %s%-13s%s", CLR_RED, CLR_RESET, up_rate, CLR_MUTED, up_bits, CLR_RESET);
+    snprintf(raw1, sizeof(raw1), "▲ %-9s %-13s", up_rate, up_bits);
+    make_box_row(info_lines[1], sizeof(info_lines[1]), row1, term_display_width(raw1), BOX_INNER_W);
+
+    char row2[128], raw2[128];
+    snprintf(row2, sizeof(row2), "%sTotal:%s %s%-18s%s", CLR_MUTED, CLR_RESET, CLR_BOLD_WHITE, up_tot, CLR_RESET);
+    snprintf(raw2, sizeof(raw2), "Total: %-18s", up_tot);
+    make_box_row(info_lines[2], sizeof(info_lines[2]), row2, term_display_width(raw2), BOX_INNER_W);
+
+    make_box_row(info_lines[3], sizeof(info_lines[3]), "", 0, BOX_INNER_W);
+
+    char row4[128], raw4[128];
+    snprintf(row4, sizeof(row4), "%s▼%s %-9s %s%-13s%s", CLR_GREEN, CLR_RESET, down_rate, CLR_MUTED, down_bits, CLR_RESET);
+    snprintf(raw4, sizeof(raw4), "▼ %-9s %-13s", down_rate, down_bits);
+    make_box_row(info_lines[4], sizeof(info_lines[4]), row4, term_display_width(raw4), BOX_INNER_W);
+
+    char row5[128], raw5[128];
+    snprintf(row5, sizeof(row5), "%sTotal:%s %s%-18s%s", CLR_MUTED, CLR_RESET, CLR_BOLD_WHITE, down_tot, CLR_RESET);
+    snprintf(raw5, sizeof(raw5), "Total: %-18s", down_tot);
+    make_box_row(info_lines[5], sizeof(info_lines[5]), row5, term_display_width(raw5), BOX_INNER_W);
+
+    make_box_bottom(info_lines[6], sizeof(info_lines[6]), "▼ download", 10, CLR_GREEN, BOX_INNER_W);
 
     int samples = graph_w * 2;
     double *data_rx = calloc((size_t)samples, sizeof(double));
