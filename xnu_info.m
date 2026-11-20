@@ -198,6 +198,13 @@ void printGPUStats(void) {
     printGPUStats_to(nil);
 }
 
+// Per-core recent utilization trace (populated by printCPUStats_to, consumed by printSystemStats_to)
+#define XINFO_MAX_CORES 64
+#define XINFO_CORE_SAMPLES 7
+static double g_xinfo_core_samples[XINFO_MAX_CORES][XINFO_CORE_SAMPLES];
+static int    g_xinfo_core_sample_count = 0;
+static int    g_xinfo_core_count = 0;
+
 // --- 3. CPU Core & Load Statistics ---
 void printCPUStats_to(NSMutableString *out) {
     xinfo_emit(out, "\n\x1b[48;5;204m\x1b[1m\x1b[30m 🅰️ CPU                                                     \x1b[0m\n");
@@ -219,48 +226,67 @@ void printCPUStats_to(NSMutableString *out) {
     }
     xinfo_emit(out, "%-20s: %d\n", "Logical Cores", logical_cores);
 
-    // 2. Real-time CPU Load Calculation
-    // CPU load requires measuring tick diffs over a slice of time.
-    processor_info_array_t cpuInfo1, cpuInfo2;
-    mach_msg_type_number_t numCpuInfo1, numCpuInfo2;
-    natural_t numCPUs;
-    
-    // Take Snapshot 1
-    kern_return_t kr = host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &numCPUs, &cpuInfo1, &numCpuInfo1);
-    if (kr != KERN_SUCCESS) return;
-    
-    // Sleep for 250ms to gather a delta
-    [NSThread sleepForTimeInterval:0.25];
-    
-    // Take Snapshot 2
-    kr = host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &numCPUs, &cpuInfo2, &numCpuInfo2);
-    if (kr == KERN_SUCCESS) {
-        double total_user = 0, total_sys = 0, total_idle = 0;
-        
+    // 2. Real-time CPU Load Calculation (multi-slice over ~245ms for live per-core sparklines)
+    processor_info_array_t snaps[XINFO_CORE_SAMPLES + 1] = {0};
+    mach_msg_type_number_t snapCounts[XINFO_CORE_SAMPLES + 1] = {0};
+    natural_t numCPUs = 0;
+
+    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &numCPUs, &snaps[0], &snapCounts[0]) != KERN_SUCCESS) {
+        return;
+    }
+
+    int gotSnaps = 1;
+    for (int s = 1; s <= XINFO_CORE_SAMPLES; s++) {
+        [NSThread sleepForTimeInterval:0.035];
+        natural_t nC = 0;
+        if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &nC, &snaps[s], &snapCounts[s]) == KERN_SUCCESS && nC == numCPUs) {
+            gotSnaps++;
+        } else {
+            break;
+        }
+    }
+
+    if (gotSnaps >= 2) {
+        int last = gotSnaps - 1;
+        g_xinfo_core_count = (int)(numCPUs < XINFO_MAX_CORES ? numCPUs : XINFO_MAX_CORES);
+        g_xinfo_core_sample_count = last;
+
+        double total_user = 0, total_sys = 0;
         for (unsigned i = 0; i < numCPUs; i++) {
-            integer_t user_diff = cpuInfo2[(CPU_STATE_MAX * i) + CPU_STATE_USER] - cpuInfo1[(CPU_STATE_MAX * i) + CPU_STATE_USER];
-            integer_t sys_diff  = cpuInfo2[(CPU_STATE_MAX * i) + CPU_STATE_SYSTEM] - cpuInfo1[(CPU_STATE_MAX * i) + CPU_STATE_SYSTEM];
-            integer_t idle_diff = cpuInfo2[(CPU_STATE_MAX * i) + CPU_STATE_IDLE] - cpuInfo1[(CPU_STATE_MAX * i) + CPU_STATE_IDLE];
-            integer_t nice_diff = cpuInfo2[(CPU_STATE_MAX * i) + CPU_STATE_NICE] - cpuInfo1[(CPU_STATE_MAX * i) + CPU_STATE_NICE];
-            
-            double total_ticks = user_diff + sys_diff + idle_diff + nice_diff;
-            if (total_ticks > 0) {
-                total_user += (user_diff + nice_diff) / total_ticks;
-                total_sys  += sys_diff / total_ticks;
-                total_idle += idle_diff / total_ticks;
+            integer_t u = snaps[last][(CPU_STATE_MAX * i) + CPU_STATE_USER] - snaps[0][(CPU_STATE_MAX * i) + CPU_STATE_USER];
+            integer_t sys = snaps[last][(CPU_STATE_MAX * i) + CPU_STATE_SYSTEM] - snaps[0][(CPU_STATE_MAX * i) + CPU_STATE_SYSTEM];
+            integer_t idl = snaps[last][(CPU_STATE_MAX * i) + CPU_STATE_IDLE] - snaps[0][(CPU_STATE_MAX * i) + CPU_STATE_IDLE];
+            integer_t nic = snaps[last][(CPU_STATE_MAX * i) + CPU_STATE_NICE] - snaps[0][(CPU_STATE_MAX * i) + CPU_STATE_NICE];
+            double tot = (double)(u + sys + idl + nic);
+            if (tot > 0) {
+                total_user += (double)(u + nic) / tot;
+                total_sys  += (double)sys / tot;
+            }
+
+            if ((int)i < XINFO_MAX_CORES) {
+                for (int s = 0; s < last; s++) {
+                    integer_t su = snaps[s + 1][(CPU_STATE_MAX * i) + CPU_STATE_USER] - snaps[s][(CPU_STATE_MAX * i) + CPU_STATE_USER];
+                    integer_t ss = snaps[s + 1][(CPU_STATE_MAX * i) + CPU_STATE_SYSTEM] - snaps[s][(CPU_STATE_MAX * i) + CPU_STATE_SYSTEM];
+                    integer_t si = snaps[s + 1][(CPU_STATE_MAX * i) + CPU_STATE_IDLE] - snaps[s][(CPU_STATE_MAX * i) + CPU_STATE_IDLE];
+                    integer_t sn = snaps[s + 1][(CPU_STATE_MAX * i) + CPU_STATE_NICE] - snaps[s][(CPU_STATE_MAX * i) + CPU_STATE_NICE];
+                    double st = (double)(su + ss + si + sn);
+                    double pct = (st > 0) ? (((double)(su + sn + ss) / st) * 100.0) : 0.0;
+                    if (pct < 0.0) pct = 0.0;
+                    if (pct > 100.0) pct = 100.0;
+                    g_xinfo_core_samples[i][s] = pct;
+                }
             }
         }
-        
-        // Average across all cores
-        (void)total_idle;
-        xinfo_emit(out, "%-20s: %.1f%% (User: %.1f%%, Sys: %.1f%%)\n", "Current Load", 
+
+        xinfo_emit(out, "%-20s: %.1f%% (User: %.1f%%, Sys: %.1f%%)\n", "Current Load",
                ((total_user + total_sys) / numCPUs) * 100.0,
                (total_user / numCPUs) * 100.0,
                (total_sys / numCPUs) * 100.0);
-        
-        vm_deallocate(mach_task_self(), (vm_address_t)cpuInfo2, numCpuInfo2 * sizeof(integer_t));
     }
-    vm_deallocate(mach_task_self(), (vm_address_t)cpuInfo1, numCpuInfo1 * sizeof(integer_t));
+
+    for (int s = 0; s < gotSnaps; s++) {
+        if (snaps[s]) vm_deallocate(mach_task_self(), (vm_address_t)snaps[s], snapCounts[s] * sizeof(integer_t));
+    }
 }
 
 void printCPUStats(void) {
@@ -780,22 +806,6 @@ void printBatteryStats_to(NSMutableString *out) {
     else if (fullChg && extConn) stateStr = "AC Connected (Full)";
     else if (extConn) stateStr = "AC Connected (On Hold)";
 
-    const char *chgClr = (curPct >= 50) ? "\x1b[38;5;78m" : (curPct >= 20 ? "\x1b[38;5;220m" : "\x1b[38;5;203m");
-    xinfo_emit(out, "%-20s: ", "Charge Level");
-    xinfo_append_bar(out, (double)curPct, 14, chgClr);
-    xinfo_emit(out, " %lld%% (%s)\n", (long long)curPct, stateStr);
-
-    if (designCap > 0 && rawMax > 0) {
-        double healthPct = (100.0 * (double)rawMax) / (double)designCap;
-        const char *hClr = (healthPct >= 80.0) ? "\x1b[38;5;114m" : (healthPct >= 65.0 ? "\x1b[38;5;220m" : "\x1b[38;5;203m");
-        xinfo_emit(out, "%-20s: ", "Battery Health");
-        xinfo_append_bar(out, healthPct, 14, hClr);
-        xinfo_emit(out, " %.1f%% (%lld / %lld mAh)\n", healthPct, (long long)rawMax, (long long)designCap);
-    }
-
-    xinfo_emit(out, "%-20s: %lld mAh now | %lld mAh nominal\n",
-               "Raw Capacity", (long long)rawCur, (long long)(nomCap > 0 ? nomCap : rawMax));
-
     if (isChg && ttf > 0 && ttf < 65535) {
         xinfo_emit(out, "%-20s: %lldh %02lldm to full\n", "Time Remaining", (long long)(ttf / 60), (long long)(ttf % 60));
     } else if (!extConn && tte > 0 && tte < 65535) {
@@ -806,10 +816,26 @@ void printBatteryStats_to(NSMutableString *out) {
                    chgCapable ? "Charge Capable" : "Non-Charging");
     }
 
+    xinfo_emit(out, "%-20s: %lld mAh now | %lld mAh nominal\n",
+               "Raw Capacity", (long long)rawCur, (long long)(nomCap > 0 ? nomCap : rawMax));
+
     double volts = (double)voltageMv / 1000.0;
     double watts = (volts * (double)activeMa) / 1000.0;
     xinfo_emit(out, "%-20s: %.3f V  |  %+lld mA  |  %+.2f W\n",
                "Electricals", volts, (long long)activeMa, watts);
+
+    const char *chgClr = (curPct >= 50) ? "\x1b[38;5;45m" : (curPct >= 20 ? "\x1b[38;5;220m" : "\x1b[38;5;203m");
+    xinfo_emit(out, "%-20s: ", "Charge Level");
+    xinfo_append_bar(out, (double)curPct, 14, chgClr);
+    xinfo_emit(out, " %lld%% (%s)\n", (long long)curPct, stateStr);
+
+    if (designCap > 0 && rawMax > 0) {
+        double healthPct = (100.0 * (double)rawMax) / (double)designCap;
+        const char *hClr = (healthPct >= 80.0) ? "\x1b[38;5;117m" : (healthPct >= 65.0 ? "\x1b[38;5;220m" : "\x1b[38;5;203m");
+        xinfo_emit(out, "%-20s: ", "Battery Health");
+        xinfo_append_bar(out, healthPct, 14, hClr);
+        xinfo_emit(out, " %.1f%% (%lld / %lld mAh)\n", healthPct, (long long)rawMax, (long long)designCap);
+    }
 
     if (tempRaw > 0) {
         double c = (double)tempRaw / 100.0;
@@ -958,6 +984,113 @@ static int cmp_carveout_desc(const void *a, const void *b) {
     return ra->regionId - rb->regionId;
 }
 
+typedef struct {
+    int cpuId;
+    int clusterId;
+    char clusterType;
+    char arch[24];
+    char state[16];
+    uint64_t l2Bytes;
+    uint64_t clockHz;
+} DTCpuCore;
+
+static int cmp_dtcpu_asc(const void *a, const void *b) {
+    return ((const DTCpuCore *)a)->cpuId - ((const DTCpuCore *)b)->cpuId;
+}
+
+static void xinfo_fmt_freq(uint64_t hz, char *buf, size_t len) {
+    if (hz >= 1000000000ULL) {
+        snprintf(buf, len, "%.1fGHz", (double)hz / 1e9);
+    } else if (hz >= 1000000ULL) {
+        snprintf(buf, len, "%.1fMHz", (double)hz / 1e6);
+    } else if (hz >= 1000ULL) {
+        snprintf(buf, len, "%.1fKHz", (double)hz / 1e3);
+    } else {
+        snprintf(buf, len, "%.1fhȥ", (double)hz);
+    }
+}
+
+static BOOL xinfo_pmgr_freq_range(CFDictionaryRef props, CFStringRef key, uint64_t *minHz, uint64_t *maxHz) {
+    if (!props || !key) return NO;
+    CFTypeRef ref = CFDictionaryGetValue(props, key);
+    if (!ref || CFGetTypeID(ref) != CFDataGetTypeID()) return NO;
+    CFDataRef d = (CFDataRef)ref;
+    CFIndex len = CFDataGetLength(d);
+    const UInt8 *bytes = CFDataGetBytePtr(d);
+    if (!bytes || len < 8) return NO;
+
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (CFIndex off = 0; off + 8 <= len; off += 8) {
+        uint32_t rawFreq = 0;
+        memcpy(&rawFreq, bytes + off, 4);
+        uint32_t f = OSSwapLittleToHostInt32(rawFreq);
+        if (f > 0) {
+            if (f < lo) lo = f;
+            if (f > hi) hi = f;
+        }
+    }
+    if (hi == 0) return NO;
+    if (minHz) *minHz = lo;
+    if (maxHz) *maxHz = hi;
+    return YES;
+}
+
+static NSString *xinfo_extract_ascii_items(CFTypeRef ref, int maxItems) {
+    if (!ref || CFGetTypeID(ref) != CFDataGetTypeID()) return nil;
+    CFDataRef d = (CFDataRef)ref;
+    CFIndex len = CFDataGetLength(d);
+    const UInt8 *b = CFDataGetBytePtr(d);
+    if (!b || len <= 0) return nil;
+
+    NSMutableArray *items = [NSMutableArray array];
+    CFIndex i = 0;
+    while (i < len && (int)[items count] < maxItems) {
+        while (i < len && (b[i] < 0x20 || b[i] > 0x7E)) i++;
+        CFIndex s = i;
+        while (i < len && ((b[i] >= 0x20 && b[i] <= 0x7E) || (i + 2 < len && b[i] == 0xE2 && b[i+1] == 0x80 && b[i+2] == 0x99))) {
+            if (b[i] == 0xE2) i += 3; else i++;
+        }
+        if (i - s >= 5) {
+            NSString *tok = [[NSString alloc] initWithBytes:b + s length:(NSUInteger)(i - s) encoding:NSUTF8StringEncoding];
+            if (tok) {
+                NSString *trim = [tok stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if ([trim length] >= 5 && [trim rangeOfCharacterFromSet:[NSCharacterSet letterCharacterSet]].location != NSNotFound) {
+                    if (![items containsObject:trim]) [items addObject:trim];
+                }
+                [tok release];
+            }
+        }
+        i++;
+    }
+    return [items count] > 0 ? [items componentsJoinedByString:@", "] : nil;
+}
+
+static void xinfo_build_core_spark(int coreIdx, double loadHintPct, char *out, size_t outSz) {
+    static const char *const glyphs[7] = { "⣀", "⡠", "⠔", "⠊", "⠑", "⢄", "⠉" };
+    int pos = 0;
+    bool haveLive = (coreIdx >= 0 && coreIdx < g_xinfo_core_count && g_xinfo_core_sample_count > 0);
+    int n = XINFO_CORE_SAMPLES;
+    for (int i = 0; i < n && pos < (int)outSz - 5; i++) {
+        double v = 0.0;
+        if (haveLive) {
+            int si = (i < g_xinfo_core_sample_count) ? i : (g_xinfo_core_sample_count - 1);
+            v = g_xinfo_core_samples[coreIdx][si];
+        } else {
+            v = loadHintPct;
+        }
+        int level = 0;
+        if (v >= 75.0) level = 6;
+        else if (v >= 55.0) level = 4;
+        else if (v >= 35.0) level = 3;
+        else if (v >= 18.0) level = 2;
+        else if (v >= 5.0)  level = 1;
+        else level = 0;
+        int w = snprintf(out + pos, outSz - (size_t)pos, "%s", glyphs[level]);
+        if (w > 0) pos += w;
+    }
+    out[pos] = '\0';
+}
+
 // --- 8. System, Firmware & DeviceTree Summary (Native IOKit IODeviceTree) ---
 void printSystemStats_to(NSMutableString *out) {
     // 60 visual columns (white header)
@@ -969,18 +1102,34 @@ void printSystemStats_to(NSMutableString *out) {
     io_registry_entry_t prod = IORegistryEntryFromPath(mainPort, "IODeviceTree:/product");
     io_registry_entry_t chosen = IORegistryEntryFromPath(mainPort, "IODeviceTree:/chosen");
     io_registry_entry_t carve = IORegistryEntryFromPath(mainPort, "IODeviceTree:/chosen/carveout-memory-map");
+    io_registry_entry_t cpus = IORegistryEntryFromPath(mainPort, "IODeviceTree:/cpus");
+    io_registry_entry_t options = IORegistryEntryFromPath(mainPort, "IODeviceTree:/options");
+    io_registry_entry_t iboot = IORegistryEntryFromPath(mainPort, "IODeviceTree:/chosen/iBoot");
+    io_registry_entry_t pmgr = IORegistryEntryFromPath(mainPort, "IODeviceTree:/arm-io/pmgr");
+    io_registry_entry_t defaults = IORegistryEntryFromPath(mainPort, "IODeviceTree:/defaults");
 
     // Try alternate path if device-tree is nested one level down on newer Darwin trees
     if (!dt) dt = IORegistryEntryFromPath(mainPort, "IODeviceTree:/device-tree");
     if (!prod) prod = IORegistryEntryFromPath(mainPort, "IODeviceTree:/device-tree/product");
     if (!chosen) chosen = IORegistryEntryFromPath(mainPort, "IODeviceTree:/device-tree/chosen");
     if (!carve) carve = IORegistryEntryFromPath(mainPort, "IODeviceTree:/device-tree/chosen/carveout-memory-map");
+    if (!cpus) cpus = IORegistryEntryFromPath(mainPort, "IODeviceTree:/device-tree/cpus");
+    if (!options) options = IORegistryEntryFromPath(mainPort, "IODeviceTree:/device-tree/options");
+    if (!iboot) iboot = IORegistryEntryFromPath(mainPort, "IODeviceTree:/device-tree/chosen/iBoot");
+    if (!pmgr) pmgr = IORegistryEntryFromPath(mainPort, "IODeviceTree:/device-tree/arm-io/pmgr");
+    if (!defaults) defaults = IORegistryEntryFromPath(mainPort, "IODeviceTree:/device-tree/defaults");
 
     CFMutableDictionaryRef rootProps = NULL, dtProps = NULL, prodProps = NULL, chosenProps = NULL;
+    CFMutableDictionaryRef cpusProps = NULL, optProps = NULL, ibootProps = NULL, pmgrProps = NULL, defProps = NULL;
     if (root) IORegistryEntryCreateCFProperties(root, &rootProps, kCFAllocatorDefault, 0);
     if (dt) IORegistryEntryCreateCFProperties(dt, &dtProps, kCFAllocatorDefault, 0);
     if (prod) IORegistryEntryCreateCFProperties(prod, &prodProps, kCFAllocatorDefault, 0);
     if (chosen) IORegistryEntryCreateCFProperties(chosen, &chosenProps, kCFAllocatorDefault, 0);
+    if (cpus) IORegistryEntryCreateCFProperties(cpus, &cpusProps, kCFAllocatorDefault, 0);
+    if (options) IORegistryEntryCreateCFProperties(options, &optProps, kCFAllocatorDefault, 0);
+    if (iboot) IORegistryEntryCreateCFProperties(iboot, &ibootProps, kCFAllocatorDefault, 0);
+    if (pmgr) IORegistryEntryCreateCFProperties(pmgr, &pmgrProps, kCFAllocatorDefault, 0);
+    if (defaults) IORegistryEntryCreateCFProperties(defaults, &defProps, kCFAllocatorDefault, 0);
 
     NSString *prodDesc = prodProps ? xinfo_cf_to_string(CFDictionaryGetValue(prodProps, CFSTR("product-description"))) : nil;
     if (!prodDesc && prodProps) prodDesc = xinfo_cf_to_string(CFDictionaryGetValue(prodProps, CFSTR("product-name")));
@@ -1068,6 +1217,228 @@ void printSystemStats_to(NSMutableString *out) {
     xinfo_emit(out, "%-20s: %s @ %lldx | VMX: %s | NVRAM: %lldx%lldKB\n",
                "Display / Caps", gamut ? [gamut UTF8String] : "-", (long long)(dispScale > 0 ? dispScale : 1),
                hasVirt ? "Supported" : "No", (long long)nvBanks, (long long)(nvSz / 1024));
+
+    // iBoot stage boot timings in ms (24MHz timebase ticks)
+    uint64_t tbHz = 24000000ULL;
+    size_t tbSz = sizeof(tbHz);
+    sysctlbyname("hw.tbfrequency", &tbHz, &tbSz, NULL, 0);
+    if (tbHz == 0) tbHz = 24000000ULL;
+    if (ibootProps) {
+        int64_t tStart = 0, tKern = 0, tReg = 0;
+        xinfo_cf_to_int64(CFDictionaryGetValue(ibootProps, CFSTR("start-time")), &tStart);
+        xinfo_cf_to_int64(CFDictionaryGetValue(ibootProps, CFSTR("load-kernel-start")), &tKern);
+        xinfo_cf_to_int64(CFDictionaryGetValue(ibootProps, CFSTR("populate-registry-time")), &tReg);
+        if (tStart > 0 || tKern > 0 || tReg > 0) {
+            double msDiv = (double)tbHz / 1000.0;
+            xinfo_emit(out, "%-20s: iBoot %.0fms → Kernel %.0fms → DT %.0fms\n",
+                       "Boot Timing", (double)tStart / msDiv, (double)tKern / msDiv, (double)tReg / msDiv);
+        }
+    }
+
+    // PRAM / VRAM buffers & kernel storage/compressor defaults
+    uint64_t pramBytes = 0, vramBytes = 0;
+    if (dt) {
+        io_iterator_t dtIt = 0;
+        if (IORegistryEntryGetChildIterator(dt, "IODeviceTree", &dtIt) == KERN_SUCCESS && dtIt) {
+            io_registry_entry_t child = 0;
+            while ((child = IOIteratorNext(dtIt)) != 0) {
+                CFMutableDictionaryRef chProps = NULL;
+                if (IORegistryEntryCreateCFProperties(child, &chProps, kCFAllocatorDefault, 0) == KERN_SUCCESS && chProps) {
+                    NSString *dtype = xinfo_cf_to_string(CFDictionaryGetValue(chProps, CFSTR("device_type")));
+                    if ([dtype isEqualToString:@"pram"] || [dtype isEqualToString:@"vram"]) {
+                        int64_t lenVal = 0;
+                        CFArrayRef memArr = CFDictionaryGetValue(chProps, CFSTR("IODeviceMemory"));
+                        if (memArr && CFGetTypeID(memArr) == CFArrayGetTypeID() && CFArrayGetCount(memArr) > 0) {
+                            CFDictionaryRef m0 = CFArrayGetValueAtIndex(memArr, 0);
+                            if (m0 && CFGetTypeID(m0) == CFDictionaryGetTypeID()) {
+                                xinfo_cf_to_int64(CFDictionaryGetValue(m0, CFSTR("length")), &lenVal);
+                            }
+                        }
+                        if (lenVal <= 0) {
+                            CFTypeRef regRef = CFDictionaryGetValue(chProps, CFSTR("reg"));
+                            if (regRef && CFGetTypeID(regRef) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)regRef) >= 16) {
+                                uint64_t pair[2] = {0, 0};
+                                memcpy(pair, CFDataGetBytePtr((CFDataRef)regRef), 16);
+                                lenVal = (int64_t)OSSwapLittleToHostInt64(pair[1]);
+                            }
+                        }
+                        if (lenVal > 0) {
+                            if ([dtype isEqualToString:@"vram"]) vramBytes = (uint64_t)lenVal;
+                            else pramBytes = (uint64_t)lenVal;
+                        }
+                    }
+                    CFRelease(chProps);
+                }
+                IOObjectRelease(child);
+            }
+            IOObjectRelease(dtIt);
+        }
+    }
+    if (vramBytes > 0 || pramBytes > 0) {
+        char vb[32], pb[32];
+        xinfo_fmt_size(vramBytes, vb, sizeof(vb));
+        xinfo_fmt_size(pramBytes, pb, sizeof(pb));
+        xinfo_emit(out, "%-20s: VRAM %s  |  PRAM %s\n", "DT Framebuffers",
+                   vramBytes > 0 ? vb : "-", pramBytes > 0 ? pb : "-");
+    }
+    if (defProps) {
+        int64_t vmComp = 0, dualNand = 0, trm = 0;
+        xinfo_cf_to_int64(CFDictionaryGetValue(defProps, CFSTR("kern.vm_compressor")), &vmComp);
+        xinfo_cf_to_int64(CFDictionaryGetValue(defProps, CFSTR("dual-spi-nand")), &dualNand);
+        xinfo_cf_to_int64(CFDictionaryGetValue(defProps, CFSTR("trm-enabled")), &trm);
+        BOOL hasJournal = (CFDictionaryGetValue(defProps, CFSTR("data-journaling")) != NULL);
+        xinfo_emit(out, "%-20s: VMComp v%lld | DualNAND:%s | Journal:%s | TRM:%s\n",
+                   "DT Defaults", (long long)vmComp,
+                   dualNand ? "Y" : "N", hasJournal ? "Y" : "N", trm ? "Y" : "N");
+    }
+
+    // Curated IODTNVRAM options (filter out IDInstallerDataV2 / panicmedic / binary blobs)
+    if (optProps) {
+        NSString *autoBoot = xinfo_cf_to_string(CFDictionaryGetValue(optProps, CFSTR("auto-boot")));
+        NSString *prevLang = xinfo_cf_to_string(CFDictionaryGetValue(optProps, CFSTR("prev-lang:kbd")));
+        NSString *otaType  = xinfo_cf_to_string(CFDictionaryGetValue(optProps, CFSTR("ota-updateType")));
+        NSString *usbcRes  = xinfo_cf_to_string(CFDictionaryGetValue(optProps, CFSTR("usbcfwflasherResult")));
+
+        CFTypeRef locRef = CFDictionaryGetValue(optProps, CFSTR("LocationServicesEnabled"));
+        int locOn = -1;
+        if (locRef && CFGetTypeID(locRef) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)locRef) >= 1) {
+            locOn = CFDataGetBytePtr((CFDataRef)locRef)[0] ? 1 : 0;
+        }
+        CFTypeRef volRef = CFDictionaryGetValue(optProps, CFSTR("SystemAudioVolume"));
+        NSString *volStr = @"-";
+        if (volRef && CFGetTypeID(volRef) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)volRef) >= 1) {
+            uint8_t vraw = CFDataGetBytePtr((CFDataRef)volRef)[0];
+            if (vraw == 0x80) volStr = @"Muted";
+            else volStr = [NSString stringWithFormat:@"%u%%", (unsigned int)(((vraw & 0x7FU) * 100U) / 127U)];
+        }
+
+        xinfo_emit(out, "\n NVRAM Options (IODTNVRAM):\n");
+        xinfo_emit(out, " ├─ %-15s: auto-boot=%s  lang=%s  OTA=%s\n",
+                   "Boot / Locale",
+                   autoBoot ? [autoBoot UTF8String] : "-",
+                   prevLang ? [prevLang UTF8String] : "-",
+                   otaType ? [otaType UTF8String] : "-");
+        xinfo_emit(out, " %s %-15s: Location=%s  Vol=%s  USB-C FW=%s\n",
+                   "├─",
+                   "Policy / FW",
+                   locOn < 0 ? "-" : (locOn ? "On" : "Off"),
+                   [volStr UTF8String],
+                   usbcRes ? [usbcRes UTF8String] : "-");
+
+        NSString *btUhe = xinfo_extract_ascii_items(CFDictionaryGetValue(optProps, CFSTR("BluetoothUHEDevices")), 2);
+        if (!btUhe) btUhe = xinfo_extract_ascii_items(CFDictionaryGetValue(optProps, CFSTR("BluetoothInfo")), 2);
+        if (btUhe && [btUhe length] > 46) {
+            btUhe = [[btUhe substringToIndex:43] stringByAppendingString:@"..."];
+        }
+        xinfo_emit(out, " └─ %-15s: %s\n", "NVRAM BT Cache",
+                   btUhe ? [btUhe UTF8String] : "None");
+    }
+
+    // DeviceTree CPU Topology + PMGR DVFS clocks + compact per-core rows
+    uint64_t eMinHz = 0, eMaxHz = 0, pMinHz = 0, pMaxHz = 0;
+    BOOL haveEDvfs = pmgrProps ? xinfo_pmgr_freq_range(pmgrProps, CFSTR("voltage-states1-sram"), &eMinHz, &eMaxHz) : NO;
+    BOOL havePDvfs = pmgrProps ? xinfo_pmgr_freq_range(pmgrProps, CFSTR("voltage-states5-sram"), &pMinHz, &pMaxHz) : NO;
+
+    if (cpus && cpusProps) {
+        int64_t maxCpus = 0, clusters = 0, pCnt = 0, eCnt = 0;
+        xinfo_cf_to_int64(CFDictionaryGetValue(cpusProps, CFSTR("max_cpus")), &maxCpus);
+        xinfo_cf_to_int64(CFDictionaryGetValue(cpusProps, CFSTR("cpu-cluster-count")), &clusters);
+        xinfo_cf_to_int64(CFDictionaryGetValue(cpusProps, CFSTR("p-core-count")), &pCnt);
+        xinfo_cf_to_int64(CFDictionaryGetValue(cpusProps, CFSTR("e-core-count")), &eCnt);
+
+        xinfo_emit(out, "\n DeviceTree CPUs (%lld max, %lld clusters: %lldE + %lldP):\n",
+                   (long long)maxCpus, (long long)clusters, (long long)eCnt, (long long)pCnt);
+        if (haveEDvfs || havePDvfs) {
+            char eLo[20] = "-", eHi[20] = "-", pLo[20] = "-", pHi[20] = "-";
+            if (haveEDvfs) { xinfo_fmt_freq(eMinHz, eLo, sizeof(eLo)); xinfo_fmt_freq(eMaxHz, eHi, sizeof(eHi)); }
+            if (havePDvfs) { xinfo_fmt_freq(pMinHz, pLo, sizeof(pLo)); xinfo_fmt_freq(pMaxHz, pHi, sizeof(pHi)); }
+            xinfo_emit(out, " DVFS Range        : E %s–%s  |  P %s–%s\n", eLo, eHi, pLo, pHi);
+        }
+
+        DTCpuCore coreList[XINFO_MAX_CORES];
+        int coreCnt = 0;
+        io_iterator_t cpuIt = 0;
+        if (IORegistryEntryGetChildIterator(cpus, "IODeviceTree", &cpuIt) == KERN_SUCCESS && cpuIt) {
+            io_registry_entry_t cNode = 0;
+            while ((cNode = IOIteratorNext(cpuIt)) != 0 && coreCnt < XINFO_MAX_CORES) {
+                CFMutableDictionaryRef cProps = NULL;
+                if (IORegistryEntryCreateCFProperties(cNode, &cProps, kCFAllocatorDefault, 0) == KERN_SUCCESS && cProps) {
+                    NSString *ctype = xinfo_cf_to_string(CFDictionaryGetValue(cProps, CFSTR("device_type")));
+                    if ([ctype isEqualToString:@"cpu"]) {
+                        DTCpuCore *cc = &coreList[coreCnt];
+                        memset(cc, 0, sizeof(*cc));
+                        int64_t cid = 0, clid = 0, l2 = 0, clk = 0;
+                        xinfo_cf_to_int64(CFDictionaryGetValue(cProps, CFSTR("cpu-id")), &cid);
+                        xinfo_cf_to_int64(CFDictionaryGetValue(cProps, CFSTR("cluster-id")), &clid);
+                        xinfo_cf_to_int64(CFDictionaryGetValue(cProps, CFSTR("l2-cache-size")), &l2);
+                        xinfo_cf_to_int64(CFDictionaryGetValue(cProps, CFSTR("clock-frequency")), &clk);
+                        NSString *clType = xinfo_cf_to_string(CFDictionaryGetValue(cProps, CFSTR("cluster-type")));
+                        NSString *compat = xinfo_cf_to_string(CFDictionaryGetValue(cProps, CFSTR("compatible")));
+                        NSString *st = xinfo_cf_to_string(CFDictionaryGetValue(cProps, CFSTR("state")));
+
+                        cc->cpuId = (int)cid;
+                        cc->clusterId = (int)clid;
+                        cc->clusterType = (clType && [clType length] > 0) ? [clType UTF8String][0] : '?';
+                        cc->l2Bytes = (l2 > 0) ? (uint64_t)l2 : 0;
+
+                        if (cc->clusterType == 'E' && haveEDvfs) cc->clockHz = eMaxHz;
+                        else if (cc->clusterType == 'P' && havePDvfs) cc->clockHz = pMaxHz;
+                        else if (clk > 0) cc->clockHz = (uint64_t)clk;
+                        else cc->clockHz = tbHz;
+
+                        NSString *shortArch = @"-";
+                        if (compat) {
+                            NSRange comma = [compat rangeOfString:@","];
+                            NSRange nextComma = [compat rangeOfString:@"," options:0 range:NSMakeRange(comma.location != NSNotFound ? comma.location + 1 : 0,
+                                                       comma.location != NSNotFound ? [compat length] - comma.location - 1 : [compat length])];
+                            if (comma.location != NSNotFound) {
+                                NSUInteger start = comma.location + 1;
+                                NSUInteger end = (nextComma.location != NSNotFound) ? nextComma.location : [compat length];
+                                shortArch = [compat substringWithRange:NSMakeRange(start, end - start)];
+                            } else {
+                                shortArch = compat;
+                            }
+                        }
+                        snprintf(cc->arch, sizeof(cc->arch), "%s", [shortArch UTF8String]);
+                        snprintf(cc->state, sizeof(cc->state), "%s", st ? ([st isEqualToString:@"running"] ? "run " : ([st isEqualToString:@"waiting"] ? "wait" : [st UTF8String])) : "-   ");
+                        coreCnt++;
+                    }
+                    CFRelease(cProps);
+                }
+                IOObjectRelease(cNode);
+            }
+            IOObjectRelease(cpuIt);
+        }
+
+        if (coreCnt > 0) {
+            qsort(coreList, (size_t)coreCnt, sizeof(DTCpuCore), cmp_dtcpu_asc);
+            for (int i = 0; i < coreCnt; i++) {
+                DTCpuCore *cc = &coreList[i];
+                char freqBuf[20], l2Buf[20], spark[48];
+                xinfo_fmt_freq(cc->clockHz, freqBuf, sizeof(freqBuf));
+                if (cc->l2Bytes >= (1024ULL * 1024ULL)) {
+                    snprintf(l2Buf, sizeof(l2Buf), "L2:%lluMB", (unsigned long long)(cc->l2Bytes / (1024ULL * 1024ULL)));
+                } else {
+                    snprintf(l2Buf, sizeof(l2Buf), "L2:%lluKB", (unsigned long long)(cc->l2Bytes / 1024ULL));
+                }
+                double latestLoad = 0.0;
+                if (cc->cpuId >= 0 && cc->cpuId < g_xinfo_core_count && g_xinfo_core_sample_count > 0) {
+                    latestLoad = g_xinfo_core_samples[cc->cpuId][g_xinfo_core_sample_count - 1];
+                }
+                xinfo_build_core_spark(cc->cpuId, latestLoad, spark, sizeof(spark));
+
+                char idStr[12];
+                snprintf(idStr, sizeof(idStr), "cpu%d", cc->cpuId);
+                const char *typClr = (cc->clusterType == 'P') ? "\x1b[38;5;204m" : "\x1b[38;5;78m";
+                const char *stClr  = (strncmp(cc->state, "run", 3) == 0) ? "\x1b[38;5;78m" : "\x1b[38;5;244m";
+
+                // Bold CPU ID is first chars of the line!
+                xinfo_emit(out, "\x1b[1;37m%-5s\x1b[0m %s%c\x1b[0m %-9.9s c%d %-6s %-6s %s%-4s\x1b[0m \x1b[38;5;117m%s\x1b[0m %3.0f%%\n",
+                           idStr, typClr, cc->clusterType, cc->arch, cc->clusterId,
+                           freqBuf, l2Buf, stClr, cc->state, spark, latestLoad);
+            }
+        }
+    }
 
     // Carveout Memory Map Visualization (decode 16-byte <base, size> pairs, ignore <00> noise)
     if (carve) {
@@ -1176,11 +1547,21 @@ void printSystemStats_to(NSMutableString *out) {
     if (dtProps) CFRelease(dtProps);
     if (prodProps) CFRelease(prodProps);
     if (chosenProps) CFRelease(chosenProps);
+    if (cpusProps) CFRelease(cpusProps);
+    if (optProps) CFRelease(optProps);
+    if (ibootProps) CFRelease(ibootProps);
+    if (pmgrProps) CFRelease(pmgrProps);
+    if (defProps) CFRelease(defProps);
     if (root) IOObjectRelease(root);
     if (dt) IOObjectRelease(dt);
     if (prod) IOObjectRelease(prod);
     if (chosen) IOObjectRelease(chosen);
     if (carve) IOObjectRelease(carve);
+    if (cpus) IOObjectRelease(cpus);
+    if (options) IOObjectRelease(options);
+    if (iboot) IOObjectRelease(iboot);
+    if (pmgr) IOObjectRelease(pmgr);
+    if (defaults) IOObjectRelease(defaults);
 }
 
 void printSystemStats(void) {
@@ -1200,13 +1581,12 @@ static void xinfo_dual_bridge_cb(const char *leftText, void *ctx) {
 
 void xnu_info_run_dual_with_callback(XnuInfoDualProgressCb cb, void *ctx) {
     @autoreleasepool {
-        NSMutableString *left = [NSMutableString stringWithCapacity:4096];
+        NSMutableString *left = [NSMutableString stringWithCapacity:8192];
         NSMutableString *right = [NSMutableString stringWithCapacity:8192];
 
         // Right column hardware queries are purely local IOKit reads (<5ms): populate first!
-        printUSBStats_to(right);
-        printBatteryStats_to(right);
         printSystemStats_to(right);
+        printUSBStats_to(right);
         const char *rightCStr = [right UTF8String];
 
         // Emit RAM + complete right column immediately
@@ -1217,10 +1597,16 @@ void xnu_info_run_dual_with_callback(XnuInfoDualProgressCb cb, void *ctx) {
         if (cb) cb([left UTF8String], rightCStr, ctx);
 
         printCPUStats_to(left);
+        // Refresh right column so per-core sparklines reflect live sampled slices
+        [right setString:@""];
+        printSystemStats_to(right);
+        printUSBStats_to(right);
+        rightCStr = [right UTF8String];
         if (cb) cb([left UTF8String], rightCStr, ctx);
 
         XnuInfoDualBridgeCtx bridge = { cb, ctx, rightCStr };
         printNetworkStats_to(left, xinfo_dual_bridge_cb, &bridge);
+        printBatteryStats_to(left);
         xinfo_emit(left, "\n");
         if (cb) cb([left UTF8String], rightCStr, ctx);
     }
@@ -1244,12 +1630,11 @@ static void xinfo_tri_bridge_cb(const char *leftText, void *ctx) {
 
 void xnu_info_run_tri_with_callback(XnuInfoTriProgressCb cb, void *ctx) {
     @autoreleasepool {
-        NSMutableString *col1 = [NSMutableString stringWithCapacity:4096];
-        NSMutableString *col2 = [NSMutableString stringWithCapacity:4096];
+        NSMutableString *col1 = [NSMutableString stringWithCapacity:8192];
+        NSMutableString *col2 = [NSMutableString stringWithCapacity:8192];
         NSMutableString *col3 = [NSMutableString stringWithCapacity:4096];
 
-        // Columns 2 & 3 use pure local IOKit queries (<5ms): populate first
-        printBatteryStats_to(col2);
+        // Columns 2 (SYSTEM) & 3 (USB) use pure local IOKit queries (<5ms): populate first
         printSystemStats_to(col2);
         printUSBStats_to(col3);
 
@@ -1263,10 +1648,15 @@ void xnu_info_run_tri_with_callback(XnuInfoTriProgressCb cb, void *ctx) {
         if (cb) cb(xinfo_skip_leading_nl([col1 UTF8String]), c2, c3, ctx);
 
         printCPUStats_to(col1);
+        // Refresh Column 2 once live per-core sparkline slices have been captured
+        [col2 setString:@""];
+        printSystemStats_to(col2);
+        c2 = xinfo_skip_leading_nl([col2 UTF8String]);
         if (cb) cb(xinfo_skip_leading_nl([col1 UTF8String]), c2, c3, ctx);
 
         XnuInfoTriBridgeCtx bridge = { cb, ctx, c2, c3 };
         printNetworkStats_to(col1, xinfo_tri_bridge_cb, &bridge);
+        printBatteryStats_to(col1);
         xinfo_emit(col1, "\n");
         if (cb) cb(xinfo_skip_leading_nl([col1 UTF8String]), c2, c3, ctx);
     }

@@ -2691,6 +2691,32 @@ static void copy_info_slice(const char *ptr, int len, char *out, size_t out_sz) 
     out[cp] = '\0';
 }
 
+static void pad_info_col_line(char *line, size_t maxlen, int target_w) {
+    // Expand full-background section headers (\x1b[48;5;...m ... \x1b[0m) to span full column width
+    if (strncmp(line, "\033[48;5;", 7) == 0) {
+        char *reset = strstr(line, "\033[0m");
+        if (reset && reset[4] == '\0') {
+            while (reset > line && reset[-1] == ' ') {
+                reset--;
+            }
+            *reset = '\0';
+            int cur_w = term_display_width(line);
+            if (cur_w <= target_w) {
+                int off = (int)(reset - line);
+                int need = target_w - cur_w;
+                for (int i = 0; i < need && off < (int)maxlen - 5; i++) {
+                    line[off++] = ' ';
+                }
+                snprintf(line + off, maxlen - (size_t)off, "\033[0m");
+                return;
+            }
+            // Narrow fallback: put reset back and let pad_line_to_width safely truncate
+            snprintf(reset, maxlen - (size_t)(reset - line), "\033[0m");
+        }
+    }
+    pad_line_to_width(line, maxlen, target_w);
+}
+
 static void render_info_screen(int cols, int rows) {
     pthread_mutex_lock(&g_info_mutex);
     char copy_c1[32768], copy_c2[32768], copy_c3[32768];
@@ -2780,9 +2806,9 @@ static void render_info_screen(int cols, int rows) {
             if (idx < c1_n) copy_info_slice(c1_p[idx], c1_l[idx], b1, sizeof(b1));
             if (idx < c2_n) copy_info_slice(c2_p[idx], c2_l[idx], b2, sizeof(b2));
             if (idx < c3_n) copy_info_slice(c3_p[idx], c3_l[idx], b3, sizeof(b3));
-            pad_line_to_width(b1, sizeof(b1), w1);
-            pad_line_to_width(b2, sizeof(b2), w2);
-            pad_line_to_width(b3, sizeof(b3), w3);
+            pad_info_col_line(b1, sizeof(b1), w1);
+            pad_info_col_line(b2, sizeof(b2), w2);
+            pad_info_col_line(b3, sizeof(b3), w3);
 
             printf("\033[%d;1H", r + 1);
             fputs(b1, stdout);
@@ -2804,8 +2830,8 @@ static void render_info_screen(int cols, int rows) {
             char b1[LINE_BUFFER_LEN] = {0}, b2[LINE_BUFFER_LEN] = {0};
             if (idx < c1_n) copy_info_slice(c1_p[idx], c1_l[idx], b1, sizeof(b1));
             if (idx < r2_n) copy_info_slice(r2_p[idx], r2_l[idx], b2, sizeof(b2));
-            pad_line_to_width(b1, sizeof(b1), w1);
-            pad_line_to_width(b2, sizeof(b2), w2);
+            pad_info_col_line(b1, sizeof(b1), w1);
+            pad_info_col_line(b2, sizeof(b2), w2);
 
             printf("\033[%d;1H", r + 1);
             fputs(b1, stdout);
@@ -2822,7 +2848,7 @@ static void render_info_screen(int cols, int rows) {
             int idx = g_info_scroll + r;
             char line[LINE_BUFFER_LEN] = {0};
             if (idx < r2_n) copy_info_slice(r2_p[idx], r2_l[idx], line, sizeof(line));
-            pad_line_to_width(line, sizeof(line), avail_w);
+            pad_info_col_line(line, sizeof(line), avail_w);
 
             printf("\033[%d;1H", r + 1);
             fputs(line, stdout);

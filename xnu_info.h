@@ -17,8 +17,8 @@ void xnu_info_run_with_callback(XnuInfoProgressCb cb, void *ctx);
 void xnu_info_run_dual_with_callback(XnuInfoDualProgressCb cb, void *ctx);
 
 /* Collects xnu_info into 3 column buffers:
- * col1: RAM, GPU, CPU, NETWORK
- * col2: BATTERY, SYSTEM
+ * col1: RAM, GPU, CPU, NETWORK, BATTERY
+ * col2: SYSTEM
  * col3: USB */
 void xnu_info_run_tri_with_callback(XnuInfoTriProgressCb cb, void *ctx);
 

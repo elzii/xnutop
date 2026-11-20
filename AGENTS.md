@@ -42,7 +42,7 @@
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Full-Screen 3-Column Info Screen (`i` toggle)**: Left (`💾 RAM`, `📟 GPU`, `🅰️ CPU`, `🌐 NETWORK`), Middle (`🔋 BATTERY`, white-header `💻 SYSTEM`), and Right (`⏏️ USB`) powered natively via IOKit (`cols >= 180` 3-col, `120..179` 2-col, `< 120` stacked), with `▐` overflow scrollbar.
+- **Full-Screen 3-Column Info Screen (`i` toggle)**: Left (`💾 RAM`, `📟 GPU`, `🅰️ CPU`, `🌐 NETWORK`, `🔋 BATTERY`), Middle (white-header `💻 SYSTEM`), and Right (`⏏️ USB`) with full-column-width color banners (`pad_info_col_line`), powered natively via IOKit (`cols >= 180` 3-col, `120..179` 2-col, `< 120` stacked), with `▐` overflow scrollbar.
 
 ---
 
@@ -57,7 +57,7 @@
 - **`xnu_info.m` / `xnu_info.h`**:
   - Standalone (`main()`) and embedded (`-DXNU_INFO_EMBEDDED`) hardware & network info engine.
   - Exposes `xnu_info_run_with_callback`, `xnu_info_run_dual_with_callback`, and `xnu_info_run_tri_with_callback`.
-  - Native frameworks with zero child processes: Mach VM (`RAM`), Metal + `AGXAccelerator` (`GPU`), `host_processor_info` (`CPU`), `SystemConfiguration`/`getifaddrs` + `NSURLSession` (`NETWORK`), IOKit `IOUSBHostDevice` (`⏏️ USB`), IOKit `AppleSmartBattery` (`🔋 BATTERY`), and filtered IOKit `Root` + `IODeviceTree` with decoded `carveout-memory-map` visualization (`💻 SYSTEM`).
+  - Native frameworks with zero child processes: Mach VM (`RAM`), Metal + `AGXAccelerator` (`GPU`), `host_processor_info` (`CPU`), `SystemConfiguration`/`getifaddrs` + `NSURLSession` (`NETWORK`), IOKit `IOUSBHostDevice` (`⏏️ USB`), IOKit `AppleSmartBattery` (`🔋 BATTERY`), and filtered IOKit `Root` + `IODeviceTree` (`product`, `chosen`, `iBoot` timing, `pram`/`vram`, `defaults`, `options` `IODTNVRAM`, `cpus` + `pmgr` DVFS per-core sparklines `⣀⡠⠔⠊⠉⠑⢄`, and decoded `carveout-memory-map` visualization under `💻 SYSTEM`).
 - **`netmon.c` / `netmon.h`**:
   - Asynchronous network monitoring engine.
   - Background worker thread collecting network interfaces via `getifaddrs`, bandwidth rates via sysctl routing socket queries.
@@ -148,4 +148,4 @@ The agent **MUST ALWAYS** execute the following update procedure:
 - **Interactive Process Controls**: Added `/` incremental process search in bold red, `k` `SIGKILL` (`kill -9`) confirmation modal, and `<Enter>` **Process Inspector** modal with spawn lineage (`PPID` chain), `KERN_PROCARGS2` / `procargs` argument parsing, `ps` snapshot, and 0.5s live CPU / Apple Silicon `AGXAccelerator` GPU / MEM bars & Braille history graphs.
 - **Scrollbars & Mouse Scrolling**: Added `\x1b[38;5;248m▐` scrollbars and mouse-wheel support to `PROC`, `NET_PROC`, `BLUETOOTH`, Process Inspector, and `Info`.
 - **UTF-8 Display Width Precision**: Added `setlocale(LC_CTYPE, ...)` + `wcwidth`-backed `utf8_char_step` (including `U+FE0F` variation selector-16 handling) in `netmon.c` and shared across `pad_line_to_width`, `get_slice_dimmed`, and modal wrappers.
-- **3-Column `xnu_info` Integration (`i`)**: Integrated `xnu_info.m` with left (`RAM`, `GPU`, `CPU`, `NETWORK`), middle (`🔋 BATTERY`, white-header `💻 SYSTEM`), and right (`⏏️ USB`) columns powered directly by native IOKit APIs (`IOUSBHostDevice`, `AppleSmartBattery`, `IODeviceTree` + decoded `carveout-memory-map` physical/FW carveout visualization), responsive collapse for narrower terminals, and overflow scrollbar support.
+- **3-Column `xnu_info` Integration (`i`)**: Integrated `xnu_info.m` with Left (`RAM`, `GPU`, `CPU`, `NETWORK`, `🔋 BATTERY`), Middle (white-header `💻 SYSTEM`), and Right (`⏏️ USB`) columns using full-column-width section banners (`pad_info_col_line`). Powered natively by IOKit (`IOUSBHostDevice`, `AppleSmartBattery`, `IODeviceTree` including `options`/`IODTNVRAM`, `iBoot` stage timings, `pram`/`vram`, `cpus` + `pmgr` DVFS per-core live sparklines `⣀⡠⠔⠊⠉⠑⢄`, and decoded `carveout-memory-map` visualization), responsive collapse for narrower terminals, and overflow scrollbar support.
