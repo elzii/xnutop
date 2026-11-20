@@ -104,9 +104,11 @@ static bool g_once = false;
 
 static bool g_show_info = false;
 static pthread_mutex_t g_info_mutex = PTHREAD_MUTEX_INITIALIZER;
-static char g_info_buf[16384] = {0};
+static char g_info_col_bufs[3][32768] = {{0}};
 static volatile bool g_info_loading = false;
 static int  g_info_scroll = 0;
+static int  g_info_total_lines = 0;
+static int  g_info_visible_lines = 1;
 
 static bool g_proc_search_mode = false;
 static bool g_kill_confirm_active = false;
@@ -2614,19 +2616,21 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
 }
 
 // ---------------------------------------------------------------------------
-// Info Screen (xnu_info integration triggered by 'i')
+// Info Screen (xnu_info 3-column integration triggered by 'i')
 // ---------------------------------------------------------------------------
-static void on_xnu_info_progress(const char *text, void *ctx) {
+static void on_xnu_info_tri_progress(const char *col1_text, const char *col2_text, const char *col3_text, void *ctx) {
     (void)ctx;
     pthread_mutex_lock(&g_info_mutex);
-    snprintf(g_info_buf, sizeof(g_info_buf), "%s", text ? text : "");
+    snprintf(g_info_col_bufs[0], sizeof(g_info_col_bufs[0]), "%s", col1_text ? col1_text : "");
+    snprintf(g_info_col_bufs[1], sizeof(g_info_col_bufs[1]), "%s", col2_text ? col2_text : "");
+    snprintf(g_info_col_bufs[2], sizeof(g_info_col_bufs[2]), "%s", col3_text ? col3_text : "");
     pthread_mutex_unlock(&g_info_mutex);
     g_need_render = 1;
 }
 
 static void *info_worker_thread(void *arg) {
     (void)arg;
-    xnu_info_run_with_callback(on_xnu_info_progress, NULL);
+    xnu_info_run_tri_with_callback(on_xnu_info_tri_progress, NULL);
     pthread_mutex_lock(&g_info_mutex);
     g_info_loading = false;
     pthread_mutex_unlock(&g_info_mutex);
@@ -2641,7 +2645,9 @@ static void start_info_collection(void) {
         return;
     }
     g_info_loading = true;
-    g_info_buf[0] = '\0';
+    g_info_col_bufs[0][0] = '\0';
+    g_info_col_bufs[1][0] = '\0';
+    g_info_col_bufs[2][0] = '\0';
     g_info_scroll = 0;
     pthread_mutex_unlock(&g_info_mutex);
 
@@ -2653,66 +2659,191 @@ static void start_info_collection(void) {
     pthread_attr_destroy(&attr);
 }
 
+static int split_info_lines(const char *buf, const char *ptrs[], int lens[], int max_lines) {
+    int count = 0;
+    if (!buf || buf[0] == '\0') return 0;
+    const char *p = buf;
+    while (*p && count < max_lines) {
+        const char *nl = strchr(p, '\n');
+        if (nl) {
+            ptrs[count] = p;
+            lens[count] = (int)(nl - p);
+            count++;
+            p = nl + 1;
+        } else {
+            ptrs[count] = p;
+            lens[count] = (int)strlen(p);
+            count++;
+            break;
+        }
+    }
+    return count;
+}
+
+static void copy_info_slice(const char *ptr, int len, char *out, size_t out_sz) {
+    if (!ptr || len <= 0 || out_sz == 0) {
+        if (out_sz > 0) out[0] = '\0';
+        return;
+    }
+    int cp = len;
+    if (cp >= (int)out_sz) cp = (int)out_sz - 1;
+    memcpy(out, ptr, (size_t)cp);
+    out[cp] = '\0';
+}
+
 static void render_info_screen(int cols, int rows) {
-    (void)cols;
     pthread_mutex_lock(&g_info_mutex);
-    char copy_buf[16384];
-    snprintf(copy_buf, sizeof(copy_buf), "%s", g_info_buf);
+    char copy_c1[32768], copy_c2[32768], copy_c3[32768];
+    snprintf(copy_c1, sizeof(copy_c1), "%s", g_info_col_bufs[0]);
+    snprintf(copy_c2, sizeof(copy_c2), "%s", g_info_col_bufs[1]);
+    snprintf(copy_c3, sizeof(copy_c3), "%s", g_info_col_bufs[2]);
     bool loading = g_info_loading;
     pthread_mutex_unlock(&g_info_mutex);
 
-    const char *line_ptrs[512];
-    int line_lens[512];
-    int line_count = 0;
+    const char *c1_p[512], *c2_p[512], *c3_p[512];
+    int c1_l[512], c2_l[512], c3_l[512];
+    int c1_n = split_info_lines(copy_c1, c1_p, c1_l, 512);
+    int c2_n = split_info_lines(copy_c2, c2_p, c2_l, 512);
+    int c3_n = split_info_lines(copy_c3, c3_p, c3_l, 512);
 
-    if (copy_buf[0] != '\0') {
-        const char *p = copy_buf;
-        while (*p && line_count < 512) {
-            const char *nl = strchr(p, '\n');
-            if (nl) {
-                line_ptrs[line_count] = p;
-                line_lens[line_count] = (int)(nl - p);
-                line_count++;
-                p = nl + 1;
-            } else {
-                line_ptrs[line_count] = p;
-                line_lens[line_count] = (int)strlen(p);
-                line_count++;
-                break;
-            }
-        }
+    // 3 columns for wide terminals (>= 180): Col1=RAM/GPU/CPU/NET, Col2=BATTERY/SYSTEM, Col3=USB
+    // 2 columns for medium (>= 120): Left=Col1, Right=Col2+Col3 stacked
+    // 1 column for narrow (< 120): stacked
+    int num_cols = (cols >= 180) ? 3 : ((cols >= 120) ? 2 : 1);
+
+    // Prepare combined right array if 2-col or stacked array if 1-col
+    const char *r2_p[1024];
+    int r2_l[1024];
+    int r2_n = 0;
+    if (num_cols == 2) {
+        for (int i = 0; i < c2_n && r2_n < 1024; i++) { r2_p[r2_n] = c2_p[i]; r2_l[r2_n] = c2_l[i]; r2_n++; }
+        if (c2_n > 0 && c3_n > 0 && r2_n < 1024) { r2_p[r2_n] = ""; r2_l[r2_n] = 0; r2_n++; }
+        for (int i = 0; i < c3_n && r2_n < 1024; i++) { r2_p[r2_n] = c3_p[i]; r2_l[r2_n] = c3_l[i]; r2_n++; }
+    } else if (num_cols == 1) {
+        for (int i = 0; i < c1_n && r2_n < 1024; i++) { r2_p[r2_n] = c1_p[i]; r2_l[r2_n] = c1_l[i]; r2_n++; }
+        if (c1_n > 0 && c2_n > 0 && r2_n < 1024) { r2_p[r2_n] = ""; r2_l[r2_n] = 0; r2_n++; }
+        for (int i = 0; i < c2_n && r2_n < 1024; i++) { r2_p[r2_n] = c2_p[i]; r2_l[r2_n] = c2_l[i]; r2_n++; }
+        if (c2_n > 0 && c3_n > 0 && r2_n < 1024) { r2_p[r2_n] = ""; r2_l[r2_n] = 0; r2_n++; }
+        for (int i = 0; i < c3_n && r2_n < 1024; i++) { r2_p[r2_n] = c3_p[i]; r2_l[r2_n] = c3_l[i]; r2_n++; }
+    }
+
+    int total_lines = 0;
+    if (num_cols == 3) {
+        total_lines = c1_n;
+        if (c2_n > total_lines) total_lines = c2_n;
+        if (c3_n > total_lines) total_lines = c3_n;
+    } else if (num_cols == 2) {
+        total_lines = (c1_n > r2_n) ? c1_n : r2_n;
+    } else {
+        total_lines = r2_n;
     }
 
     int visible_height = rows - 1;
     if (visible_height < 1) visible_height = 1;
 
+    bool has_sb = (total_lines > visible_height);
+    g_info_total_lines = total_lines;
+    g_info_visible_lines = visible_height;
+
     if (g_info_scroll < 0) g_info_scroll = 0;
-    int max_scroll = line_count - visible_height;
-    if (max_scroll < 0) max_scroll = 0;
+    int max_scroll = has_sb ? (total_lines - visible_height) : 0;
     if (g_info_scroll > max_scroll) g_info_scroll = max_scroll;
 
-    fputs("\033[H", stdout);
-    if (line_count == 0) {
+    int thumb_top = -1, thumb_bot = -1;
+    if (has_sb) {
+        int thumb_h = (visible_height * visible_height) / total_lines;
+        if (thumb_h < 1) thumb_h = 1;
+        if (thumb_h > visible_height) thumb_h = visible_height;
+        thumb_top = (max_scroll > 0) ? (g_info_scroll * (visible_height - thumb_h) + max_scroll / 2) / max_scroll : 0;
+        if (thumb_top < 0) thumb_top = 0;
+        if (thumb_top > visible_height - thumb_h) thumb_top = visible_height - thumb_h;
+        thumb_bot = thumb_top + thumb_h - 1;
+    }
+
+    int avail_w = cols - (has_sb ? 2 : 0);
+
+    if (total_lines == 0) {
         for (int r = 0; r < visible_height; r++) {
+            printf("\033[%d;1H", r + 1);
             if (r == 1) {
-                fputs("  \033[1;36mGathering system hardware & network info (xnu_info)...\033[0m", stdout);
+                fputs("  \033[1;36mGathering system hardware, battery, DeviceTree, USB & network info (xnu_info)...\033[0m", stdout);
             }
-            fputs("\033[K\n", stdout);
+            fputs("\033[K", stdout);
+        }
+    } else if (num_cols == 3) {
+        int w1 = (avail_w - 6) / 3;
+        int w2 = (avail_w - 6) / 3;
+        int w3 = avail_w - 6 - w1 - w2;
+        for (int r = 0; r < visible_height; r++) {
+            int idx = g_info_scroll + r;
+            char b1[LINE_BUFFER_LEN] = {0}, b2[LINE_BUFFER_LEN] = {0}, b3[LINE_BUFFER_LEN] = {0};
+            if (idx < c1_n) copy_info_slice(c1_p[idx], c1_l[idx], b1, sizeof(b1));
+            if (idx < c2_n) copy_info_slice(c2_p[idx], c2_l[idx], b2, sizeof(b2));
+            if (idx < c3_n) copy_info_slice(c3_p[idx], c3_l[idx], b3, sizeof(b3));
+            pad_line_to_width(b1, sizeof(b1), w1);
+            pad_line_to_width(b2, sizeof(b2), w2);
+            pad_line_to_width(b3, sizeof(b3), w3);
+
+            printf("\033[%d;1H", r + 1);
+            fputs(b1, stdout);
+            fputs(" \033[38;5;238m│\033[0m ", stdout);
+            fputs(b2, stdout);
+            fputs(" \033[38;5;238m│\033[0m ", stdout);
+            fputs(b3, stdout);
+            if (has_sb) {
+                bool on = (thumb_top >= 0 && r >= thumb_top && r <= thumb_bot);
+                fputs(on ? " \033[38;5;248m▐\033[0m" : "  ", stdout);
+            }
+            fputs("\033[K", stdout);
+        }
+    } else if (num_cols == 2) {
+        int w1 = (avail_w >= 150) ? 66 : ((avail_w - 3) / 2);
+        int w2 = avail_w - 3 - w1;
+        for (int r = 0; r < visible_height; r++) {
+            int idx = g_info_scroll + r;
+            char b1[LINE_BUFFER_LEN] = {0}, b2[LINE_BUFFER_LEN] = {0};
+            if (idx < c1_n) copy_info_slice(c1_p[idx], c1_l[idx], b1, sizeof(b1));
+            if (idx < r2_n) copy_info_slice(r2_p[idx], r2_l[idx], b2, sizeof(b2));
+            pad_line_to_width(b1, sizeof(b1), w1);
+            pad_line_to_width(b2, sizeof(b2), w2);
+
+            printf("\033[%d;1H", r + 1);
+            fputs(b1, stdout);
+            fputs(" \033[38;5;238m│\033[0m ", stdout);
+            fputs(b2, stdout);
+            if (has_sb) {
+                bool on = (thumb_top >= 0 && r >= thumb_top && r <= thumb_bot);
+                fputs(on ? " \033[38;5;248m▐\033[0m" : "  ", stdout);
+            }
+            fputs("\033[K", stdout);
         }
     } else {
         for (int r = 0; r < visible_height; r++) {
             int idx = g_info_scroll + r;
-            if (idx < line_count) {
-                fwrite(line_ptrs[idx], 1, (size_t)line_lens[idx], stdout);
+            char line[LINE_BUFFER_LEN] = {0};
+            if (idx < r2_n) copy_info_slice(r2_p[idx], r2_l[idx], line, sizeof(line));
+            pad_line_to_width(line, sizeof(line), avail_w);
+
+            printf("\033[%d;1H", r + 1);
+            fputs(line, stdout);
+            if (has_sb) {
+                bool on = (thumb_top >= 0 && r >= thumb_top && r <= thumb_bot);
+                fputs(on ? " \033[38;5;248m▐\033[0m" : "  ", stdout);
             }
-            fputs("\033[K\n", stdout);
+            fputs("\033[K", stdout);
         }
     }
 
     printf("\033[%d;1H", rows);
     printf("\x1b[48;5;235m\x1b[1m");
-    printf("\x1b[1;36m  ℹ️  XNU_INFO%s \x1b[38;5;255m[i / Esc] Return to xnutop | [↑/↓ / Wheel] Scroll | [r] Refresh | [q] Quit",
-           loading ? " (loading...)" : ":");
+    if (has_sb) {
+        printf("\x1b[1;36m  ℹ️  XNU_INFO%s (%d-%d/%d) \x1b[38;5;255m[i / Esc] Return | [↑/↓/PgUp/PgDn/Wheel] Scroll | [r] Refresh | [q] Quit",
+               loading ? " (loading...)" : "",
+               g_info_scroll + 1, g_info_scroll + visible_height, total_lines);
+    } else {
+        printf("\x1b[1;36m  ℹ️  XNU_INFO%s \x1b[38;5;255m[i / Esc] Return to xnutop | [↑/↓ / Wheel] Scroll | [r] Refresh | [q] Quit",
+               loading ? " (loading...)" : ":");
+    }
     fputs("\x1b[K\x1b[0m", stdout);
     fflush(stdout);
 }
@@ -2963,10 +3094,21 @@ int main(int argc, char **argv) {
                                     int n = (int)read(STDIN_FILENO, seq, sizeof(seq) - 1);
                                     if (n > 0) {
                                         seq[n] = '\0';
+                                        int max_s = (g_info_total_lines > g_info_visible_lines) ? (g_info_total_lines - g_info_visible_lines) : 0;
                                         if (seq[0] == '[' && seq[1] == 'A') {
                                             if (g_info_scroll > 0) g_info_scroll--;
                                         } else if (seq[0] == '[' && seq[1] == 'B') {
-                                            g_info_scroll++;
+                                            if (g_info_scroll < max_s) g_info_scroll++;
+                                        } else if (seq[0] == '[' && seq[1] == '5' && seq[2] == '~') {
+                                            g_info_scroll -= g_info_visible_lines;
+                                            if (g_info_scroll < 0) g_info_scroll = 0;
+                                        } else if (seq[0] == '[' && seq[1] == '6' && seq[2] == '~') {
+                                            g_info_scroll += g_info_visible_lines;
+                                            if (g_info_scroll > max_s) g_info_scroll = max_s;
+                                        } else if (seq[0] == '[' && seq[1] == 'H') {
+                                            g_info_scroll = 0;
+                                        } else if (seq[0] == '[' && seq[1] == 'F') {
+                                            g_info_scroll = max_s;
                                         } else if (seq[0] == '[' && seq[1] == '<') {
                                             int btn = 0, px = 0, py = 0;
                                             char mode = 0;
@@ -2976,6 +3118,7 @@ int main(int argc, char **argv) {
                                                     if (g_info_scroll < 0) g_info_scroll = 0;
                                                 } else if (btn == 65) {
                                                     g_info_scroll += 3;
+                                                    if (g_info_scroll > max_s) g_info_scroll = max_s;
                                                 }
                                             }
                                         }

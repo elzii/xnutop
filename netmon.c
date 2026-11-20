@@ -168,6 +168,12 @@ void utf8_char_step(const char *s, int *out_bytes, int *out_width) {
     if (w < 0) {
         w = (cp >= 0x1F000) ? 2 : 1;
     }
+    // Emoji Variation Selector-16 (U+FE0F = EF B8 8F) forces 2-cell emoji presentation
+    // in Kitty/modern terminals when immediately following a base symbol (e.g. ⏏️, 🅰️, ℹ️).
+    if ((unsigned char)u[len] == 0xEF && (unsigned char)u[len + 1] == 0xB8 && (unsigned char)u[len + 2] == 0x8F) {
+        len += 3;
+        if (w == 1) w = 2;
+    }
     *out_bytes = len;
     *out_width = w;
 }
