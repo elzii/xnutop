@@ -394,18 +394,30 @@ static void format_display_str(char *out, size_t out_len, const char *src, int t
     snprintf(out, out_len, "%s", buf);
 }
 
+static void bt_pad_to_width(char *line, size_t maxlen, int target_w) {
+    int cur = term_display_width(line);
+    if (cur < target_w) {
+        int off = (int)strlen(line);
+        int needed = target_w - cur;
+        for (int i = 0; i < needed && off < (int)maxlen - 1; i++) {
+            line[off++] = ' ';
+        }
+        line[off] = '\0';
+    }
+}
+
 int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scroll_offset, bool is_active) {
     pthread_mutex_lock(&g_bt_mutex);
 
     int line_idx = 0;
     const char *ind = g_sort_descending ? "▼" : "▲";
 
-    // Column widths: Name(var) Type(10) Status(11) Signal(14) Address(17)
+    // Column widths: Name(var) Type(10) Status(11) Signal(14) Address(17) + Scrollbar(2)
     int type_w   = 10;
     int stat_w   = 11;
     int sig_w    = 14;
     int addr_w   = 17;
-    int fixed    = 2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w;
+    int fixed    = 2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w + 2;
     int name_w   = width - fixed;
     if (name_w < 16) name_w = 16;
 
@@ -425,10 +437,10 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
              sig_w,  h_sig,
              addr_w, h_addr);
 
-    // Separator line matching width
+    // Separator line matching width (before scrollbar)
     char sep[512] = {0};
     int soff = snprintf(sep, sizeof(sep), "  ");
-    for (int i = 2; i < width && soff < (int)sizeof(sep) - 4; i++) {
+    for (int i = 2; i < width - 2 && soff < (int)sizeof(sep) - 4; i++) {
         soff += snprintf(sep + soff, sizeof(sep) - soff, "─");
     }
     snprintf(lines[line_idx++], 1024, "%s%s\033[0m", is_active ? "\033[1;36m" : "\033[0;37m", sep);
@@ -441,8 +453,29 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
         int visible = max_lines - 2;
         if (visible < 1) visible = 1;
 
+        int thumb_top = -1, thumb_bot = -1;
+        if (g_device_count > 0) {
+            if (g_device_count <= visible) {
+                thumb_top = 0;
+                thumb_bot = visible - 1;
+            } else {
+                int thumb_h = (visible * visible) / g_device_count;
+                if (thumb_h < 1) thumb_h = 1;
+                if (thumb_h > visible) thumb_h = visible;
+                int max_scroll = g_device_count - visible;
+                int s = scroll_offset;
+                if (s < 0) s = 0;
+                if (s > max_scroll) s = max_scroll;
+                thumb_top = (max_scroll > 0) ? (s * (visible - thumb_h) + max_scroll / 2) / max_scroll : 0;
+                if (thumb_top < 0) thumb_top = 0;
+                if (thumb_top > visible - thumb_h) thumb_top = visible - thumb_h;
+                thumb_bot = thumb_top + thumb_h - 1;
+            }
+        }
+
         for (int i = 0; i < visible; i++) {
             int idx = scroll_offset + i;
+            int row_l = line_idx++;
             if (idx < g_device_count) {
                 BtDeviceRecord *d = &g_devices[idx];
                 bool is_sel = (idx == g_selected_index && is_active);
@@ -453,7 +486,7 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                 char disp_name[256];
                 format_display_str(disp_name, sizeof(disp_name), d->name, name_w);
 
-                // Status formatting (exact 10 display columns)
+                // Status formatting (exact 11 display columns)
                 char stat_str[64];
                 if (d->connected) {
                     snprintf(stat_str, sizeof(stat_str), "%s%-*s%s", CLR_GREEN, stat_w, "CONNECTED", rst);
@@ -482,7 +515,7 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                 // Device Name color
                 const char *name_clr = is_sel ? "\033[1;37m" : (d->connected ? "\033[1;37m" : (d->in_range ? "\033[38;5;255m" : "\033[38;5;246m"));
 
-                snprintf(lines[line_idx++], 1024,
+                snprintf(lines[row_l], 1024,
                          "  %s%s%s%s %s%-*s%s %s %s \033[38;5;244m%-*s\033[0m",
                          bg,
                          name_clr, disp_name, rst,
@@ -491,8 +524,13 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                          sig_str,
                          addr_w, d->address);
             } else {
-                snprintf(lines[line_idx++], 1024, "  \033[38;5;240m--\033[0m");
+                snprintf(lines[row_l], 1024, "  \033[38;5;240m--\033[0m");
             }
+            bt_pad_to_width(lines[row_l], 1024, width - 2);
+            bool has_thumb = (thumb_top >= 0 && i >= thumb_top && i <= thumb_bot);
+            size_t cur_len = strlen(lines[row_l]);
+            snprintf(lines[row_l] + cur_len, 1024 - cur_len, "%s",
+                     has_thumb ? " \033[38;5;248m▐\033[0m" : "  ");
         }
     }
 

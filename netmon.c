@@ -1204,7 +1204,7 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
     int rx_w    = 8;
     int tx_w    = 8;
     int meter_w = 8;
-    int fixed   = 2 + pid_w + 1 + conn_w + 1 + down_w + 1 + up_w + 1 + rx_w + 1 + tx_w + 2 + meter_w + 2;
+    int fixed   = 2 + pid_w + 1 + 1 + conn_w + 1 + down_w + 1 + up_w + 1 + rx_w + 1 + tx_w + 2 + meter_w + 2; // 64 row + 2 scrollbar
     int name_w  = width - fixed;
     if (name_w < 14) name_w = 14;
 
@@ -1225,7 +1225,7 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
     // Separator rule
     char sep[512] = {0};
     int soff = snprintf(sep, sizeof(sep), "  ");
-    for (int i = 2; i < width && soff < (int)sizeof(sep) - 4; i++) {
+    for (int i = 2; i < width - 2 && soff < (int)sizeof(sep) - 4; i++) {
         soff += snprintf(sep + soff, sizeof(sep) - soff, "─");
     }
     snprintf(lines[line_idx++], 1024, "%s%s\033[0m", is_active ? "\033[1;36m" : "\033[0;37m", sep);
@@ -1240,8 +1240,31 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
     int visible = max_lines - 3;
     if (visible < 1) visible = 1;
 
+    int thumb_top = -1, thumb_bot = -1;
+    int total_procs = (int)g_proc_count;
+    if (total_procs > 0) {
+        if (total_procs <= visible) {
+            thumb_top = 0;
+            thumb_bot = visible - 1;
+        } else {
+            int thumb_h = (visible * visible) / total_procs;
+            if (thumb_h < 1) thumb_h = 1;
+            if (thumb_h > visible) thumb_h = visible;
+            int max_scroll = total_procs - visible;
+            int s = scroll_offset;
+            if (s < 0) s = 0;
+            if (s > max_scroll) s = max_scroll;
+            thumb_top = (max_scroll > 0) ? (s * (visible - thumb_h) + max_scroll / 2) / max_scroll : 0;
+            if (thumb_top < 0) thumb_top = 0;
+            if (thumb_top > visible - thumb_h) thumb_top = visible - thumb_h;
+            thumb_bot = thumb_top + thumb_h - 1;
+        }
+    }
+
+    int data_start_line = line_idx;
     for (int i = 0; i < visible; i++) {
         int idx = scroll_offset + i;
+        int row_l = line_idx++;
         if (idx < (int)g_proc_count) {
             InternalProcessRecord *p = &g_procs[idx];
             bool is_sel = (idx == g_selected_index && is_active);
@@ -1274,7 +1297,7 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
             const char *bg = is_sel ? CLR_SEL_BG : "";
             const char *rst = is_sel ? ("\033[0m" CLR_SEL_BG) : "\033[0m";
 
-            snprintf(lines[line_idx++], 1024,
+            snprintf(lines[row_l], 1024,
                      "  %s\033[38;5;117m%-*d%s \033[38;5;221m%-*.*s%s \033[38;5;152m%*d%s \033[1;32m%*s%s \033[1;91m%*s%s \033[38;5;114m%*s%s \033[38;5;203m%*s%s  \033[1;32m%s%s\033[1;91m%s\033[0m",
                      bg,
                      pid_w, p->pid, rst,
@@ -1287,14 +1310,21 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
                      meter_rx, rst,
                      meter_tx);
         } else {
-            snprintf(lines[line_idx++], 1024, "  \033[38;5;240m--\033[0m");
+            snprintf(lines[row_l], 1024, "  \033[38;5;240m--\033[0m");
         }
+        pad_to_width(lines[row_l], 1024, width - 2);
+        bool has_thumb = (thumb_top >= 0 && i >= thumb_top && i <= thumb_bot);
+        size_t cur_len = strlen(lines[row_l]);
+        snprintf(lines[row_l] + cur_len, 1024 - cur_len, "%s",
+                 has_thumb ? " \033[38;5;248m▐\033[0m" : "  ");
     }
 
     snprintf(lines[line_idx++], 1024, "\033[0;37m%s\033[0m", sep);
 
     for (int k = 0; k < line_idx; k++) {
-        pad_to_width(lines[k], 1024, width);
+        if (k < data_start_line || k == line_idx - 1) {
+            pad_to_width(lines[k], 1024, width);
+        }
     }
 
     pthread_mutex_unlock(&g_mutex);
