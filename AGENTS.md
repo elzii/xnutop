@@ -30,39 +30,46 @@
 │   • Temperature color coding, CPU usage color scales │   • Native IOBluetoothDeviceInquiry scanner                     │
 │   • GPU utilization, wattage, and shared RAM         │   • Signal RSSI meter (████ -55dBm), Status, MAC addresses      │
 │                                                      │   • Extends dynamically to bottom of right pane                 │
-│ 🟣 CPU :: Activity Graph                             │                                                                 │
+│ 🟣 CPU :: Activity Graph (hidden unless --graph-cpu) │                                                                 │
 │   • 60-second Unicode braille activity graph         │                                                                 │
 │                                                      │                                                                 │
 │ 🔶 PROC :: Processes Monitor                         │                                                                 │
 │   • CPU%, MEM%, Memory Bytes, PID, Process Name      │                                                                 │
-│   • Extends dynamically to bottom of left pane       │                                                                 │
+│   • '/' Search (red), 'k' Kill (-9), 'Enter' Inspect │                                                                 │
+│   • Expands vertically to bottom with ▐ scrollbar    │                                                                 │
 ├──────────────────────────────────────────────────────┴─────────────────────────────────────────────────────────────────┤
-│ 💡 Pinned Status Bar: [Tab/Shift+Tab] Hop Section | [←/→] IF/Panes | [↑/↓] Select | [s] Sort | [r] Rev Sort | [?] Help │
+│ 💡 Pinned Status Bar: [Tab] Section | [←/→] Panes | [↑/↓] Select | [/] Search | [k] Kill | [i] Info | [?] Help | [q]   │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+- **Full-Screen 3-Column Info Screen (`i` toggle)**: Left (`💾 RAM`, `📟 GPU`, `🅰️ CPU`, `🌐 NETWORK`), Middle (`🔋 BATTERY`, white-header `💻 SYSTEM`), and Right (`⏏️ USB`) powered natively via IOKit (`cols >= 180` 3-col, `120..179` 2-col, `< 120` stacked), with `▐` overflow scrollbar.
 
 ---
 
 ## 2. Source Tree Layout
 
 - **`main.m`**:
-  - Application entry point, terminal compositor, event loop (`poll()`), signal handling (`SIGWINCH`, `SIGINT`).
+  - Application entry point, CLI flags (`--interval`, `--graph-cpu`, `--once`, `--help`), terminal compositor, event loop (`poll()`), signal handling (`SIGWINCH`, `SIGINT`).
   - System metrics collectors: Disks via `statfs`, Memory via `host_statistics64`, CPU/GPU via `host_processor_info` and IOKit SMC/AGX.
-  - Process monitor: `libproc` process traversal (`proc_listpids`, `proc_pidinfo`), delta CPU calculation, and memory aggregation.
-  - Side-by-side terminal compositor (`left_w + 3 + right_w == cols`).
-  - Viewport scroll manager, pinned bottom status bar renderer.
+  - Process monitor: `libproc` process traversal (`proc_listpids`, `proc_pidinfo`), delta CPU calculation, per-PID CPU/GPU/MEM ring-buffer history (`ProcHistSlot`), incremental search (`/`), `SIGKILL` confirmation modal (`k`), and **Process Inspector** modal (`<Enter>`) with spawn lineage, `KERN_PROCARGS2`/`procargs` argument extraction, `ps` snapshot, and 0.5s live Braille/bar telemetry.
+  - Side-by-side dual-pane dashboard compositor (`left_w + 3 + right_w == cols`), dimmed-background modal overlay renderer, and 3-column `xnu_info` screen renderer (`render_info_screen`).
+  - Viewport scrollbars (`\x1b[38;5;248m▐`), mouse wheel scrolling, and pinned bottom status bar renderer.
+- **`xnu_info.m` / `xnu_info.h`**:
+  - Standalone (`main()`) and embedded (`-DXNU_INFO_EMBEDDED`) hardware & network info engine.
+  - Exposes `xnu_info_run_with_callback`, `xnu_info_run_dual_with_callback`, and `xnu_info_run_tri_with_callback`.
+  - Native frameworks with zero child processes: Mach VM (`RAM`), Metal + `AGXAccelerator` (`GPU`), `host_processor_info` (`CPU`), `SystemConfiguration`/`getifaddrs` + `NSURLSession` (`NETWORK`), IOKit `IOUSBHostDevice` (`⏏️ USB`), IOKit `AppleSmartBattery` (`🔋 BATTERY`), and filtered IOKit `Root` + `IODeviceTree` with decoded `carveout-memory-map` visualization (`💻 SYSTEM`).
 - **`netmon.c` / `netmon.h`**:
   - Asynchronous network monitoring engine.
   - Background worker thread collecting network interfaces via `getifaddrs`, bandwidth rates via sysctl routing socket queries.
   - Socket inspection via `proc_pidinfo(PROC_PIDLISTFDS)` for TCP/UDP connections.
-  - Network process table formatting, multi-column sorting, and ASCII/Braille chart rendering.
+  - Network process table formatting, multi-column sorting, `▐` scrollbar, ASCII/Braille chart rendering, and `utf8_char_step` / `term_display_width` (`wcwidth` + `U+FE0F` emoji presentation handling).
 - **`bluetooth.m` / `bluetooth.h`**:
   - Native macOS `IOBluetooth` integration using `IOBluetoothDeviceInquiry`.
   - Scans paired and nearby Bluetooth devices, monitors RSSI changes, classifies device classes (Keyboards, Trackpads, Watches, Audio, Phones).
-  - Thread-safe table renderer with sorting and signal bar formatting.
+  - Thread-safe table renderer with sorting, `▐` scrollbar, and signal bar formatting.
 - **`Makefile`**:
-  - Builds the binary `xnutop` with Clang (`cc -std=c99 -Wall -Wextra -O2`), linking `Foundation`, `CoreServices`, `IOKit`, `CoreFoundation`, `IOBluetooth`, and `pthread`.
-  - Automatically creates a symlink `xnumemtop -> xnutop`.
+  - Builds the binary `xnutop` with Clang (`cc -std=c99 -Wall -Wextra -O2 -DXNU_INFO_EMBEDDED`), linking `Foundation`, `CoreServices`, `IOKit`, `CoreFoundation`, `IOBluetooth`, `SystemConfiguration`, `Metal`, and `pthread`.
+  - Compiles `main.m`, `netmon.c`, `bluetooth.m`, and `xnu_info.m`.
 - **`TRANSCRIPT.md`**:
   - Human-readable chronological log of the complete agentic development process.
 
@@ -80,7 +87,9 @@ When modifying this codebase, **always adhere to the following strict convention
    - Separator divider: `" │ "` (width 3).
    - Total width: `left_w + 3 + right_w == cols`.
 2. Every line in the left and right buffers **must be passed through `pad_line_to_width`** (which safely clamps and pads to the exact column width).
-3. Any character string formatting must account for multi-byte Unicode characters (such as Braille `⣿`, bullets `●`, and arrows `▲`/`▼`) using `term_display_width` rather than `strlen`.
+3. Any character string formatting and slicing (`pad_line_to_width`, `get_slice_dimmed`, `append_detail_wrapped`) MUST use `utf8_char_step` / `term_display_width` (`wcwidth` after UTF-8 `LC_CTYPE` locale setup, plus `U+FE0F` emoji presentation detection) rather than `strlen` or byte heuristics, ensuring wide emojis (`❎`, `⏏️`, `🅰️`, `ℹ️`), Braille (`⣿`), bullets (`●`), and arrows (`▲`/`▼`) never shift panel borders or wrap lines.
+4. Omit `[ACTIVE]` text badges from section headers; active styling (`48;5;250m` + `◀`) indicates focus.
+5. Draw right-edge scrollbars using `\x1b[38;5;248m▐\x1b[0m` in `PROC`, `NET_PROC`, `BLUETOOTH`, Process Inspector, and overflowing `Info` screens.
 
 ### B. Table Column Alignment & Sorting Carets
 1. **Space before Sorting Caret**: Always format table column headers with a space preceding the sorting indicator (e.g. `CPU% ▼`, `DOWN/s ▼`, `STATUS ▼`).
@@ -105,11 +114,15 @@ When modifying this codebase, **always adhere to the following strict convention
 | `s` / `S` | Active Table | Cycle sort column in active table |
 | `r` / `R` | Active Table | Reverse sorting direction (`▼` Descending ⇋ `▲` Ascending) |
 | `c` / `m` / `p` / `n` | Active Table | Direct jump sort: `c` (CPU/Conn), `m` (Mem), `p` (PID/Type), `n` (Name) |
-| `Enter` | Net Proc | Toggle detailed socket drawer for selected network process |
+| `Enter` | Proc / Net Proc | In `PROC`: open Process Inspector modal; in `NET_PROC`: toggle detailed socket drawer |
+| `/` | Proc | Enter incremental process search mode (query & matches highlighted in red) |
+| `k` / `K` | Proc / Inspector | Open `kill -9` (`SIGKILL`) confirmation dialog for selected / inspected PID |
+| `i` / `I` | Global / Info | Toggle full-screen 3-column `xnu_info` hardware/network/USB/battery/system view |
 | `t` / `T` | Net Proc | Toggle session bandwidth totals vs lifetime interface totals |
-| `?` | Memory / Help | Toggle Memory Breakdown Guide tooltip |
+| `?` | Global | Toggle centered Help overlay modal (dimmed background) |
+| `Esc` | Modals / Info | Close Help, Kill Confirm, Process Inspector, Search, or return from Info screen |
 | `q` / `Ctrl+C` | Global | Clean exit, restoring terminal raw mode and cursor visibility |
-| **Mouse Click** | Global | Click any section header to focus it; click table column headers to sort; click interface badge to cycle |
+| **Mouse Click / Wheel** | Global | Click headers to focus, column headers to sort, interface badge to cycle; scroll wheel scrolls `PROC`, `NET_PROC`, `BLUETOOTH`, Process Inspector, and `Info` |
 
 ---
 
@@ -126,3 +139,13 @@ The agent **MUST ALWAYS** execute the following update procedure:
    - Include the full chronological narrative from Turn 1 to the latest turn.
    - Document user prompts, engineering decisions, bug root causes, file diffs, and verification steps.
 4. Verify that `TRANSCRIPT.md` is complete, properly formatted with GitHub Flavored Markdown, and saved cleanly.
+
+---
+
+## 6. Session Additions Log (Latest Feature Milestone)
+
+- **Clean UI & CLI Options**: Removed `[ACTIVE]` text from headers; hid `CPU :: Activity Graph` by default (opt-in via `--graph-cpu`) so `PROC` dynamically expands to fill left-pane height.
+- **Interactive Process Controls**: Added `/` incremental process search in bold red, `k` `SIGKILL` (`kill -9`) confirmation modal, and `<Enter>` **Process Inspector** modal with spawn lineage (`PPID` chain), `KERN_PROCARGS2` / `procargs` argument parsing, `ps` snapshot, and 0.5s live CPU / Apple Silicon `AGXAccelerator` GPU / MEM bars & Braille history graphs.
+- **Scrollbars & Mouse Scrolling**: Added `\x1b[38;5;248m▐` scrollbars and mouse-wheel support to `PROC`, `NET_PROC`, `BLUETOOTH`, Process Inspector, and `Info`.
+- **UTF-8 Display Width Precision**: Added `setlocale(LC_CTYPE, ...)` + `wcwidth`-backed `utf8_char_step` (including `U+FE0F` variation selector-16 handling) in `netmon.c` and shared across `pad_line_to_width`, `get_slice_dimmed`, and modal wrappers.
+- **3-Column `xnu_info` Integration (`i`)**: Integrated `xnu_info.m` with left (`RAM`, `GPU`, `CPU`, `NETWORK`), middle (`🔋 BATTERY`, white-header `💻 SYSTEM`), and right (`⏏️ USB`) columns powered directly by native IOKit APIs (`IOUSBHostDevice`, `AppleSmartBattery`, `IODeviceTree` + decoded `carveout-memory-map` physical/FW carveout visualization), responsive collapse for narrower terminals, and overflow scrollbar support.
