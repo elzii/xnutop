@@ -80,6 +80,7 @@ uint64_t netmon_get_disp_rx(void);
 uint64_t netmon_get_disp_tx(void);
 
 int  term_display_width(const char *s);
+void utf8_char_step(const char *s, int *out_bytes, int *out_width);
 
 /* Renderers into line buffers */
 int  netmon_render_chart_lines(char lines[7][1024], int width);

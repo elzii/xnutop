@@ -19,6 +19,8 @@
 #import <mach/mach_time.h>
 #import <libproc.h>
 #import <dirent.h>
+#import <pwd.h>
+#import <errno.h>
 #import <signal.h>
 #import <unistd.h>
 #import <termios.h>
@@ -26,6 +28,7 @@
 #import <time.h>
 #import <math.h>
 #import <ctype.h>
+#import <locale.h>
 #import <pthread.h>
 #include "netmon.h"
 #import "bluetooth.h"
@@ -110,6 +113,11 @@ static bool g_kill_confirm_active = false;
 static pid_t g_kill_target_pid = 0;
 static char g_kill_target_name[128] = {0};
 static char g_kill_error[128] = {0};
+
+static bool g_proc_detail_active = false;
+static int  g_proc_detail_scroll = 0;
+static int  g_proc_detail_body_total = 0;
+static int  g_proc_detail_body_visible = 20;
 
 static bool g_proc_follow_sel = true;
 static bool g_net_follow_sel = true;
@@ -776,6 +784,68 @@ static int g_proc_scroll = 0;
 static int g_proc_selected = 0;
 static char g_search_query[64] = {0};
 
+#define PROC_HIST_SLOTS 512
+#define PROC_HIST_LEN   36
+
+typedef struct {
+    pid_t pid;
+    double cpu[PROC_HIST_LEN];
+    double mem[PROC_HIST_LEN];
+    int count;
+    uint64_t gen;
+} ProcHistSlot;
+
+static ProcHistSlot g_proc_hist[PROC_HIST_SLOTS];
+static uint64_t g_proc_hist_gen = 0;
+
+static void record_proc_history(pid_t pid, double cpu_pct, double mem_pct, uint64_t gen) {
+    int free_idx = -1, oldest_idx = 0;
+    uint64_t oldest_gen = UINT64_MAX;
+    for (int i = 0; i < PROC_HIST_SLOTS; i++) {
+        if (g_proc_hist[i].pid == pid) {
+            ProcHistSlot *s = &g_proc_hist[i];
+            if (s->count < PROC_HIST_LEN) {
+                s->cpu[s->count] = cpu_pct;
+                s->mem[s->count] = mem_pct;
+                s->count++;
+            } else {
+                memmove(&s->cpu[0], &s->cpu[1], sizeof(double) * (PROC_HIST_LEN - 1));
+                memmove(&s->mem[0], &s->mem[1], sizeof(double) * (PROC_HIST_LEN - 1));
+                s->cpu[PROC_HIST_LEN - 1] = cpu_pct;
+                s->mem[PROC_HIST_LEN - 1] = mem_pct;
+            }
+            s->gen = gen;
+            return;
+        }
+        if (g_proc_hist[i].pid <= 0 && free_idx == -1) free_idx = i;
+        if (g_proc_hist[i].gen < oldest_gen) {
+            oldest_gen = g_proc_hist[i].gen;
+            oldest_idx = i;
+        }
+    }
+    int slot = (free_idx != -1) ? free_idx : oldest_idx;
+    memset(&g_proc_hist[slot], 0, sizeof(ProcHistSlot));
+    g_proc_hist[slot].pid = pid;
+    g_proc_hist[slot].cpu[0] = cpu_pct;
+    g_proc_hist[slot].mem[0] = mem_pct;
+    g_proc_hist[slot].count = 1;
+    g_proc_hist[slot].gen = gen;
+}
+
+static void get_proc_history(pid_t pid, double cpu_out[PROC_HIST_LEN], double mem_out[PROC_HIST_LEN], int *count_out) {
+    for (int i = 0; i < PROC_HIST_SLOTS; i++) {
+        if (g_proc_hist[i].pid == pid) {
+            memcpy(cpu_out, g_proc_hist[i].cpu, sizeof(double) * PROC_HIST_LEN);
+            memcpy(mem_out, g_proc_hist[i].mem, sizeof(double) * PROC_HIST_LEN);
+            *count_out = g_proc_hist[i].count;
+            return;
+        }
+    }
+    memset(cpu_out, 0, sizeof(double) * PROC_HIST_LEN);
+    memset(mem_out, 0, sizeof(double) * PROC_HIST_LEN);
+    *count_out = 0;
+}
+
 static int proc_compare(const void *a, const void *b) {
     const ProcessEntry *pa = (const ProcessEntry *)a;
     const ProcessEntry *pb = (const ProcessEntry *)b;
@@ -901,6 +971,13 @@ static void collect_processes(uint64_t total_ram) {
         g_prev_procs = curr;
         g_prev_proc_count = valid;
         g_prev_proc_ts = now_ts;
+
+        if (elapsed_sec > 0.05) {
+            g_proc_hist_gen++;
+            for (int i = 0; i < valid; i++) {
+                record_proc_history(curr[i].pid, curr[i].cpu_pct, curr[i].mem_pct, g_proc_hist_gen);
+            }
+        }
     } else {
         free(curr);
     }
@@ -975,13 +1052,9 @@ static void pad_line_to_width(char *line, size_t maxlen, int target_width) {
             continue;
         }
         int char_len = 1, char_w = 1;
-        unsigned char c = *s;
-        if (c < 0x80) { char_len = 1; char_w = 1; }
-        else if ((c & 0xE0) == 0xC0) { char_len = s[1] ? 2 : 1; char_w = 1; }
-        else if ((c & 0xF0) == 0xE0) { char_len = (s[1] && s[2]) ? 3 : 1; char_w = 1; }
-        else if ((c & 0xF8) == 0xF0) { char_len = (s[1] && s[2] && s[3]) ? 4 : 1; char_w = 2; }
+        utf8_char_step((const char *)s, &char_len, &char_w);
 
-        if (w + char_w > target_width) break;
+        if (w + char_w > target_width || out_i + char_len >= (int)sizeof(tmp) - 10) break;
         for (int k = 0; k < char_len && s[k]; k++) {
             tmp[out_i++] = s[k];
         }
@@ -1158,7 +1231,7 @@ static int build_help_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[/] / [k]\033[0m          Search processes (PROC) / Kill -9 selected PID", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[s] / [r]\033[0m          Cycle sort column / Reverse sort direction (▲ / ▼)", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[c / m / p / n]\033[0m    Quick sort: CPU/Conn (c), Mem (m), PID/Type (p), Name", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Enter] / [t]\033[0m      Toggle socket drawer (NET) / Session vs Lifetime", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Enter] / [t]\033[0m      Inspect PROC / Socket drawer (NET) / Totals", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[i] / [?] / [q]\033[0m    Toggle System Info (xnu_info) / Help / Quit", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "        \033[1;37mPress \033[1;33m'?'\033[1;37m, \033[1;33m[Esc]\033[1;37m, or click anywhere to close this popup\033[0m", box_w, clr);
@@ -1201,6 +1274,690 @@ static int build_kill_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
     return idx;
 }
 
+// ---------------------------------------------------------------------------
+// Process Detail Inspector Modal (Enter in PROC)
+// ---------------------------------------------------------------------------
+#define MAX_DETAIL_ARGS 96
+#define MAX_DETAIL_PS   8
+
+typedef struct {
+    pid_t pid;
+    pid_t ppid;
+    pid_t pgid;
+    uid_t uid;
+    gid_t gid;
+    int nice_val;
+    uint32_t bsd_status;
+    uint64_t start_sec;
+    char name[128];
+    char user[64];
+    char parent_name[128];
+    char lineage[512];
+    char exec_path[PATH_MAX];
+    char cwd_path[PATH_MAX];
+
+    double cpu_pct;
+    double gpu_pct;
+    double mem_pct;
+    uint64_t mem_rss;
+    uint64_t mem_vsz;
+    uint64_t cpu_user_ns;
+    uint64_t cpu_sys_ns;
+    int threads;
+    int csw;
+    int faults;
+    int pageins;
+    int syscalls_mach;
+    int syscalls_unix;
+
+    int fd_total;
+    int fd_vnode;
+    int fd_socket;
+    int fd_pipe;
+    int fd_kqueue;
+
+    uint64_t gpu_total_ns;
+    char gpu_api[32];
+
+    uint64_t prev_cpu_ns;
+    uint64_t prev_gpu_ns;
+    uint64_t prev_sample_ts;
+
+    double cpu_hist[PROC_HIST_LEN];
+    double gpu_hist[PROC_HIST_LEN];
+    double mem_hist[PROC_HIST_LEN];
+    int hist_count;
+
+    int argc_val;
+    char arg_lines[MAX_DETAIL_ARGS][512];
+    int arg_line_count;
+
+    char ps_lines[MAX_DETAIL_PS][512];
+    int ps_line_count;
+    bool alive;
+} ProcDetailState;
+
+static ProcDetailState g_proc_detail;
+
+static uint64_t read_pid_gpu_time_ns(pid_t target_pid, char *api_out, size_t api_len) {
+    if (api_out && api_len > 0) api_out[0] = '\0';
+    if (target_pid <= 0) return 0;
+
+    mach_port_t mainPort = MACH_PORT_NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (IOMainPort(MACH_PORT_NULL, &mainPort) != KERN_SUCCESS) return 0;
+#pragma clang diagnostic pop
+
+    CFMutableDictionaryRef matchDict = IOServiceMatching("AGXAccelerator");
+    if (!matchDict) return 0;
+
+    uint64_t sum_ns = 0;
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(mainPort, matchDict, &it) == KERN_SUCCESS && it) {
+        io_registry_entry_t agx = 0;
+        while ((agx = IOIteratorNext(it)) != 0) {
+            io_iterator_t childIt = 0;
+            if (IORegistryEntryGetChildIterator(agx, kIOServicePlane, &childIt) == KERN_SUCCESS && childIt) {
+                io_registry_entry_t child = 0;
+                while ((child = IOIteratorNext(childIt)) != 0) {
+                    CFTypeRef creatorRef = IORegistryEntryCreateCFProperty(child, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0);
+                    if (creatorRef && CFGetTypeID(creatorRef) == CFStringGetTypeID()) {
+                        char cbuf[128] = {0};
+                        CFStringGetCString((CFStringRef)creatorRef, cbuf, sizeof(cbuf), kCFStringEncodingUTF8);
+                        int cpid = 0;
+                        if (sscanf(cbuf, "pid %d,", &cpid) == 1 && cpid == (int)target_pid) {
+                            CFTypeRef usageRef = IORegistryEntryCreateCFProperty(child, CFSTR("AppUsage"), kCFAllocatorDefault, 0);
+                            if (usageRef && CFGetTypeID(usageRef) == CFArrayGetTypeID()) {
+                                CFArrayRef arr = (CFArrayRef)usageRef;
+                                CFIndex cnt = CFArrayGetCount(arr);
+                                for (CFIndex i = 0; i < cnt; i++) {
+                                    CFTypeRef elem = CFArrayGetValueAtIndex(arr, i);
+                                    if (elem && CFGetTypeID(elem) == CFDictionaryGetTypeID()) {
+                                        CFDictionaryRef d = (CFDictionaryRef)elem;
+                                        CFNumberRef gpuTime = (CFNumberRef)CFDictionaryGetValue(d, CFSTR("accumulatedGPUTime"));
+                                        if (gpuTime) {
+                                            int64_t val = 0;
+                                            CFNumberGetValue(gpuTime, kCFNumberSInt64Type, &val);
+                                            if (val > 0) sum_ns += (uint64_t)val;
+                                        }
+                                        if (api_out && api_len > 0 && api_out[0] == '\0') {
+                                            CFStringRef apiStr = (CFStringRef)CFDictionaryGetValue(d, CFSTR("API"));
+                                            if (apiStr && CFGetTypeID(apiStr) == CFStringGetTypeID()) {
+                                                CFStringGetCString(apiStr, api_out, (CFIndex)api_len, kCFStringEncodingUTF8);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (usageRef) CFRelease(usageRef);
+                        }
+                    }
+                    if (creatorRef) CFRelease(creatorRef);
+                    IOObjectRelease(child);
+                }
+                IOObjectRelease(childIt);
+            }
+            IOObjectRelease(agx);
+        }
+        IOObjectRelease(it);
+    }
+    return sum_ns;
+}
+
+static void strip_procargs_prefix(char *line) {
+    // Strips NSLog prefix: "YYYY-MM-DD HH:MM:SS.SSS procargs[pid:tid] "
+    char *tag = strstr(line, "procargs[");
+    if (tag && (tag - line) < 40) {
+        char *rb = strstr(tag, "] ");
+        if (rb) {
+            memmove(line, rb + 2, strlen(rb + 2) + 1);
+            return;
+        }
+        rb = strchr(tag, ']');
+        if (rb && rb[1] != '\0') {
+            memmove(line, rb + 1, strlen(rb + 1) + 1);
+        }
+    }
+}
+
+static void collect_proc_args_info(ProcDetailState *st) {
+    st->arg_line_count = 0;
+    st->argc_val = 0;
+    st->exec_path[0] = '\0';
+
+    if (proc_pidpath(st->pid, st->exec_path, sizeof(st->exec_path)) <= 0) {
+        st->exec_path[0] = '\0';
+    }
+
+    // Native sysctl KERN_PROCARGS2 extraction (matching procargs behavior)
+    int mib[3] = { CTL_KERN, KERN_ARGMAX, 0 };
+    int argmax = 0;
+    size_t sz = sizeof(argmax);
+    if (sysctl(mib, 2, &argmax, &sz, NULL, 0) == 0 && argmax > 0) {
+        char *buf = (char *)malloc((size_t)argmax);
+        if (buf) {
+            int pmib[3] = { CTL_KERN, KERN_PROCARGS2, st->pid };
+            size_t psize = (size_t)argmax;
+            if (sysctl(pmib, 3, buf, &psize, NULL, 0) == 0 && psize >= sizeof(int)) {
+                int nargs = 0;
+                memcpy(&nargs, buf, sizeof(int));
+                st->argc_val = nargs;
+
+                char *p = buf + sizeof(int);
+                char *end = buf + psize;
+                if (p < end && *p != '\0') {
+                    snprintf(st->exec_path, sizeof(st->exec_path), "%.*s", (int)(end - p), p);
+                }
+                while (p < end && *p != '\0') p++;
+                while (p < end && *p == '\0') p++;
+
+                for (int i = 0; i < nargs && p < end && st->arg_line_count < MAX_DETAIL_ARGS; i++) {
+                    snprintf(st->arg_lines[st->arg_line_count++], 512, "argv[%d]: %.*s", i, (int)(end - p), p);
+                    while (p < end && *p != '\0') p++;
+                    p++;
+                }
+                free(buf);
+                return;
+            }
+            free(buf);
+        }
+    }
+
+    // Fallback: invoke 'procargs' as a child process and strip NSLog prefix
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "procargs %d 2>&1", (int)st->pid);
+    FILE *fp = popen(cmd, "r");
+    if (fp) {
+        char line[1024];
+        bool skip_next_exec_line = false;
+        while (fgets(line, sizeof(line), fp) && st->arg_line_count < MAX_DETAIL_ARGS) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                line[--len] = '\0';
+            }
+            strip_procargs_prefix(line);
+            if (strncmp(line, "Attempting to get arguments", 27) == 0) continue;
+            if (strncmp(line, "Executable Path:", 16) == 0) {
+                skip_next_exec_line = true;
+                continue;
+            }
+            if (skip_next_exec_line) {
+                skip_next_exec_line = false;
+                char *trimmed = line;
+                while (*trimmed == ' ') trimmed++;
+                if (trimmed[0] != '\0' && st->exec_path[0] == '\0') {
+                    snprintf(st->exec_path, sizeof(st->exec_path), "%s", trimmed);
+                }
+                continue;
+            }
+            if (strncmp(line, "Arguments (argc =", 17) == 0) {
+                sscanf(line, "Arguments (argc = %d)", &st->argc_val);
+                continue;
+            }
+            char *trimmed = line;
+            while (*trimmed == ' ') trimmed++;
+            if (trimmed[0] != '\0') {
+                snprintf(st->arg_lines[st->arg_line_count++], 512, "%s", trimmed);
+            }
+        }
+        pclose(fp);
+    }
+}
+
+static void collect_proc_ps_lines(ProcDetailState *st) {
+    st->ps_line_count = 0;
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd),
+             "ps -p %d -o pid,ppid,pgid,uid,user,stat,ni,pri,etime,time,%%cpu,%%mem,rss,vsz,tty 2>/dev/null",
+             (int)st->pid);
+    FILE *fp = popen(cmd, "r");
+    if (fp) {
+        char line[512];
+        while (fgets(line, sizeof(line), fp) && st->ps_line_count < MAX_DETAIL_PS) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                line[--len] = '\0';
+            }
+            if (len > 0) {
+                snprintf(st->ps_lines[st->ps_line_count++], 512, "%s", line);
+            }
+        }
+        pclose(fp);
+    }
+}
+
+static void build_spawn_lineage(pid_t pid, char *out, size_t out_len, char *parent_out, size_t parent_len) {
+    pid_t chain_pids[16];
+    char chain_names[16][64];
+    int depth = 0;
+    pid_t cur = pid;
+
+    while (cur > 0 && depth < 16) {
+        struct proc_bsdinfo bsd;
+        if (proc_pidinfo(cur, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) != sizeof(bsd)) break;
+
+        chain_pids[depth] = cur;
+        if (proc_name(cur, chain_names[depth], sizeof(chain_names[depth])) <= 0 || chain_names[depth][0] == '\0') {
+            snprintf(chain_names[depth], sizeof(chain_names[depth]), "%s",
+                     bsd.pbi_name[0] ? bsd.pbi_name : bsd.pbi_comm);
+        }
+        if (depth == 1 && parent_out && parent_len > 0) {
+            snprintf(parent_out, parent_len, "%s", chain_names[depth]);
+        }
+        depth++;
+
+        pid_t pp = (pid_t)bsd.pbi_ppid;
+        if (pp == cur || pp <= 0) break;
+        bool seen = false;
+        for (int k = 0; k < depth; k++) {
+            if (chain_pids[k] == pp) { seen = true; break; }
+        }
+        if (seen) break;
+        cur = pp;
+    }
+
+    int off = 0;
+    out[0] = '\0';
+    for (int i = depth - 1; i >= 0; i--) {
+        off += snprintf(out + off, out_len - (size_t)off, "%s%s (%d)",
+                        (i == depth - 1) ? "" : " ➔ ",
+                        chain_names[i], (int)chain_pids[i]);
+        if (off >= (int)out_len - 1) break;
+    }
+}
+
+static void refresh_proc_detail_live(uint64_t total_ram, bool refresh_ps) {
+    ProcDetailState *st = &g_proc_detail;
+    if (st->pid <= 0) return;
+
+    uint64_t now_ts = mach_absolute_time();
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+
+    struct proc_bsdinfo bsd;
+    if (proc_pidinfo(st->pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) == sizeof(bsd)) {
+        st->ppid = (pid_t)bsd.pbi_ppid;
+        st->pgid = (pid_t)bsd.pbi_pgid;
+        st->uid = bsd.pbi_uid;
+        st->gid = bsd.pbi_gid;
+        st->nice_val = bsd.pbi_nice;
+        st->bsd_status = bsd.pbi_status;
+        st->start_sec = bsd.pbi_start_tvsec;
+        struct passwd *pw = getpwuid(bsd.pbi_uid);
+        snprintf(st->user, sizeof(st->user), "%s", pw ? pw->pw_name : "unknown");
+    }
+
+    struct proc_taskinfo ti;
+    if (proc_pidinfo(st->pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == sizeof(ti)) {
+        st->alive = true;
+        st->mem_rss = ti.pti_resident_size;
+        st->mem_vsz = ti.pti_virtual_size;
+        st->mem_pct = total_ram > 0 ? ((double)ti.pti_resident_size / (double)total_ram) * 100.0 : 0.0;
+        st->cpu_user_ns = ti.pti_total_user;
+        st->cpu_sys_ns = ti.pti_total_system;
+        st->threads = ti.pti_threadnum;
+        st->csw = ti.pti_csw;
+        st->faults = ti.pti_faults;
+        st->pageins = ti.pti_pageins;
+        st->syscalls_mach = ti.pti_syscalls_mach;
+        st->syscalls_unix = ti.pti_syscalls_unix;
+
+        uint64_t tot_cpu_ns = ti.pti_total_user + ti.pti_total_system;
+        char api_tmp[32] = {0};
+        uint64_t tot_gpu_ns = read_pid_gpu_time_ns(st->pid, api_tmp, sizeof(api_tmp));
+        if (api_tmp[0] != '\0') {
+            snprintf(st->gpu_api, sizeof(st->gpu_api), "%s", api_tmp);
+        }
+        st->gpu_total_ns = tot_gpu_ns;
+
+        if (st->prev_sample_ts > 0 && now_ts > st->prev_sample_ts) {
+            uint64_t diff_ns = ((now_ts - st->prev_sample_ts) * tb.numer) / tb.denom;
+            if (diff_ns > 50000000ULL) {
+                double dt = (double)diff_ns;
+                st->cpu_pct = (tot_cpu_ns >= st->prev_cpu_ns) ? ((double)(tot_cpu_ns - st->prev_cpu_ns) / dt) * 100.0 : 0.0;
+                st->gpu_pct = (tot_gpu_ns >= st->prev_gpu_ns) ? ((double)(tot_gpu_ns - st->prev_gpu_ns) / dt) * 100.0 : 0.0;
+                if (st->gpu_pct > 100.0) st->gpu_pct = 100.0;
+
+                if (st->hist_count < PROC_HIST_LEN) {
+                    st->cpu_hist[st->hist_count] = st->cpu_pct;
+                    st->gpu_hist[st->hist_count] = st->gpu_pct;
+                    st->mem_hist[st->hist_count] = st->mem_pct;
+                    st->hist_count++;
+                } else {
+                    memmove(&st->cpu_hist[0], &st->cpu_hist[1], sizeof(double) * (PROC_HIST_LEN - 1));
+                    memmove(&st->gpu_hist[0], &st->gpu_hist[1], sizeof(double) * (PROC_HIST_LEN - 1));
+                    memmove(&st->mem_hist[0], &st->mem_hist[1], sizeof(double) * (PROC_HIST_LEN - 1));
+                    st->cpu_hist[PROC_HIST_LEN - 1] = st->cpu_pct;
+                    st->gpu_hist[PROC_HIST_LEN - 1] = st->gpu_pct;
+                    st->mem_hist[PROC_HIST_LEN - 1] = st->mem_pct;
+                }
+                st->prev_cpu_ns = tot_cpu_ns;
+                st->prev_gpu_ns = tot_gpu_ns;
+                st->prev_sample_ts = now_ts;
+            }
+        } else {
+            st->prev_cpu_ns = tot_cpu_ns;
+            st->prev_gpu_ns = tot_gpu_ns;
+            st->prev_sample_ts = now_ts;
+        }
+    } else {
+        st->alive = false;
+    }
+
+    struct proc_vnodepathinfo vpi;
+    if (proc_pidinfo(st->pid, PROC_PIDVNODEPATHINFO, 0, &vpi, sizeof(vpi)) == sizeof(vpi)) {
+        snprintf(st->cwd_path, sizeof(st->cwd_path), "%s", vpi.pvi_cdir.vip_path);
+    }
+
+    int fdbuf_size = proc_pidinfo(st->pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (fdbuf_size > 0) {
+        struct proc_fdinfo *fds = (struct proc_fdinfo *)malloc((size_t)fdbuf_size);
+        if (fds) {
+            int nbytes = proc_pidinfo(st->pid, PROC_PIDLISTFDS, 0, fds, fdbuf_size);
+            int nfd = nbytes / (int)sizeof(struct proc_fdinfo);
+            st->fd_total = nfd;
+            st->fd_vnode = 0;
+            st->fd_socket = 0;
+            st->fd_pipe = 0;
+            st->fd_kqueue = 0;
+            for (int i = 0; i < nfd; i++) {
+                if (fds[i].proc_fdtype == PROX_FDTYPE_VNODE) st->fd_vnode++;
+                else if (fds[i].proc_fdtype == PROX_FDTYPE_SOCKET) st->fd_socket++;
+                else if (fds[i].proc_fdtype == PROX_FDTYPE_PIPE) st->fd_pipe++;
+                else if (fds[i].proc_fdtype == PROX_FDTYPE_KQUEUE) st->fd_kqueue++;
+            }
+            free(fds);
+        }
+    }
+
+    if (refresh_ps) {
+        collect_proc_ps_lines(st);
+    }
+}
+
+static void open_proc_detail(const ProcessEntry *pe, uint64_t total_ram) {
+    memset(&g_proc_detail, 0, sizeof(g_proc_detail));
+    ProcDetailState *st = &g_proc_detail;
+    st->pid = pe->pid;
+    snprintf(st->name, sizeof(st->name), "%s", pe->name);
+    st->cpu_pct = pe->cpu_pct;
+    st->mem_pct = pe->mem_pct;
+    st->mem_rss = pe->mem_bytes;
+    st->alive = true;
+
+    get_proc_history(pe->pid, st->cpu_hist, st->mem_hist, &st->hist_count);
+    if (st->hist_count == 0) {
+        st->cpu_hist[0] = pe->cpu_pct;
+        st->mem_hist[0] = pe->mem_pct;
+        st->hist_count = 1;
+    }
+
+    build_spawn_lineage(pe->pid, st->lineage, sizeof(st->lineage), st->parent_name, sizeof(st->parent_name));
+    collect_proc_args_info(st);
+    refresh_proc_detail_live(total_ram, true);
+
+    g_proc_detail_scroll = 0;
+    g_proc_detail_active = true;
+}
+
+static void append_detail_wrapped(char body[][LINE_BUFFER_LEN], int *cnt, int max_cnt,
+                                  const char *first_prefix, const char *cont_prefix,
+                                  const char *text, const char *text_clr, int inner_w) {
+    if (!text || text[0] == '\0') return;
+    int p1_w = term_display_width(first_prefix);
+    int pc_w = term_display_width(cont_prefix);
+    const char *p = text;
+    bool first = true;
+
+    while (*p && *cnt < max_cnt) {
+        const char *pfx = first ? first_prefix : cont_prefix;
+        int avail = inner_w - (first ? p1_w : pc_w);
+        if (avail < 12) avail = 12;
+
+        char chunk[LINE_BUFFER_LEN];
+        int ci = 0, cw = 0;
+        while (*p && ci < (int)sizeof(chunk) - 8) {
+            int clen = 1, w = 1;
+            utf8_char_step(p, &clen, &w);
+            if (cw > 0 && cw + w > avail) break;
+            if (cw == 0 && w > avail) break;
+            if (clen == 1 && ((unsigned char)*p < 0x20 || (unsigned char)*p == 0x7f)) {
+                chunk[ci++] = ' ';
+                cw += 1;
+            } else {
+                for (int k = 0; k < clen && p[k]; k++) chunk[ci++] = p[k];
+                cw += w;
+            }
+            p += clen;
+        }
+        chunk[ci] = '\0';
+        if (ci == 0 && *p) p++;
+        snprintf(body[(*cnt)++], LINE_BUFFER_LEN, "%s%s%s\033[0m",
+                 pfx, text_clr ? text_clr : "", chunk);
+        first = false;
+    }
+}
+
+static void append_metric_graph_rows(char body[][LINE_BUFFER_LEN], int *cnt, int max_cnt,
+                                     const char *label, double pct, const char *bar_clr,
+                                     const double hist[PROC_HIST_LEN], int hist_count,
+                                     const char *extra_info) {
+    if (*cnt + 2 > max_cnt) return;
+
+    double peak = 25.0;
+    for (int i = 0; i < hist_count; i++) {
+        if (hist[i] > peak) peak = hist[i];
+    }
+    if (peak <= 25.0) peak = 25.0;
+    else if (peak <= 50.0) peak = 50.0;
+    else if (peak <= 100.0) peak = 100.0;
+    else {
+        peak = ceil(peak / 50.0) * 50.0;
+    }
+
+    char top_line[LINE_BUFFER_LEN];
+    char bot_line[LINE_BUFFER_LEN];
+
+    // Top row: label + bar + pct + top half of 2-row braille graph (50%..100% of scale)
+    snprintf(top_line, sizeof(top_line), "   \033[1;37m%-4s\033[0m ", label);
+    append_cpu_bar_colored(top_line, sizeof(top_line), pct > 100.0 ? 100.0 : pct, 16, bar_clr);
+    int off = (int)strlen(top_line);
+    snprintf(top_line + off, sizeof(top_line) - (size_t)off, " %s%5.1f%%\033[0m  \033[38;5;244m%3.0f%% ┤\033[0m ", bar_clr, pct, peak);
+
+    snprintf(bot_line, sizeof(bot_line), "        %-16s         \033[38;5;244m  0%% ┴\033[0m ", "");
+
+    int pad_slots = PROC_HIST_LEN - hist_count;
+    for (int s = 0; s < PROC_HIST_LEN; s += 2) {
+        double v1 = (s >= pad_slots) ? hist[s - pad_slots] : 0.0;
+        double v2 = (s + 1 >= pad_slots) ? hist[s + 1 - pad_slots] : 0.0;
+        double p1 = (v1 / peak) * 100.0;
+        double p2 = (v2 / peak) * 100.0;
+        if (p1 > 100.0) p1 = 100.0;
+        if (p2 > 100.0) p2 = 100.0;
+
+        int h1_tot = (int)((p1 / 100.0) * 8.0 + 0.5);
+        int h2_tot = (int)((p2 / 100.0) * 8.0 + 0.5);
+        if (p1 > 0.2 && h1_tot == 0) h1_tot = 1;
+        if (p2 > 0.2 && h2_tot == 0) h2_tot = 1;
+
+        int t1 = (h1_tot > 4) ? (h1_tot - 4) : 0;
+        int t2 = (h2_tot > 4) ? (h2_tot - 4) : 0;
+        int b1 = (h1_tot > 4) ? 4 : h1_tot;
+        int b2 = (h2_tot > 4) ? 4 : h2_tot;
+
+        const char *gclr = (s >= pad_slots) ? bar_clr : "\033[38;5;238m";
+        size_t tlen = strlen(top_line);
+        snprintf(top_line + tlen, sizeof(top_line) - tlen, "%s", gclr);
+        append_braille(top_line, sizeof(top_line), t1, t2);
+
+        size_t blen = strlen(bot_line);
+        if (s < pad_slots) {
+            snprintf(bot_line + blen, sizeof(bot_line) - blen, "\033[38;5;238m─");
+        } else if (b1 == 0 && b2 == 0) {
+            snprintf(bot_line + blen, sizeof(bot_line) - blen, "\033[38;5;240m⣀");
+        } else {
+            snprintf(bot_line + blen, sizeof(bot_line) - blen, "%s", gclr);
+            append_braille(bot_line, sizeof(bot_line), b1, b2);
+        }
+    }
+
+    size_t tlen = strlen(top_line);
+    snprintf(top_line + tlen, sizeof(top_line) - tlen, "\033[0m");
+    size_t blen = strlen(bot_line);
+    snprintf(bot_line + blen, sizeof(bot_line) - blen, "\033[0m  %s", extra_info ? extra_info : "");
+
+    snprintf(body[(*cnt)++], LINE_BUFFER_LEN, "%s", top_line);
+    snprintf(body[(*cnt)++], LINE_BUFFER_LEN, "%s", bot_line);
+}
+
+static int build_proc_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, int max_box_h) {
+    const ProcDetailState *st = &g_proc_detail;
+    const char *clr = "\033[1;36m";
+    static char body[256][LINE_BUFFER_LEN];
+    int bcnt = 0;
+    int content_w = box_w - 4; // -2 borders, -2 scrollbar gutter
+
+    // Resource graphs section
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "  \033[1;36m📊 LIVE USAGE & TELEMETRY GRAPHS\033[0m   %s",
+             st->alive ? "\033[1;32m● RUNNING\033[0m" : "\033[1;31m● EXITED\033[0m");
+
+    char extra[160];
+    double tot_cpu_s = (double)(st->cpu_user_ns + st->cpu_sys_ns) / 1e9;
+    snprintf(extra, sizeof(extra), "\033[38;5;245mThreads: %d | CPU Time: %.2fs\033[0m", st->threads, tot_cpu_s);
+    append_metric_graph_rows(body, &bcnt, 256, "CPU", st->cpu_pct, color_for_cpu_pct(st->cpu_pct), st->cpu_hist, st->hist_count, extra);
+
+    if (st->gpu_total_ns > 0 || st->gpu_api[0] != '\0') {
+        snprintf(extra, sizeof(extra), "\033[38;5;245m%s GPU Time: %.2fs\033[0m",
+                 st->gpu_api[0] ? st->gpu_api : "Metal", (double)st->gpu_total_ns / 1e9);
+    } else {
+        snprintf(extra, sizeof(extra), "\033[38;5;244mNo active GPU/Metal client\033[0m");
+    }
+    append_metric_graph_rows(body, &bcnt, 256, "GPU", st->gpu_pct, "\033[1;35m", st->gpu_hist, st->hist_count, extra);
+
+    NSString *rssStr = humanMemBytes(st->mem_rss);
+    NSString *vszStr = humanMemBytes(st->mem_vsz);
+    snprintf(extra, sizeof(extra), "\033[38;5;245mRSS: %s | VSZ: %s\033[0m", [rssStr UTF8String], [vszStr UTF8String]);
+    append_metric_graph_rows(body, &bcnt, 256, "MEM", st->mem_pct, "\033[1;36m", st->mem_hist, st->hist_count, extra);
+
+    body[bcnt++][0] = '\0';
+
+    // Identity & Spawn Lineage
+    snprintf(body[bcnt++], LINE_BUFFER_LEN, "  \033[1;36m🧬 IDENTITY & SPAWN LINEAGE\033[0m");
+    append_detail_wrapped(body, &bcnt, 256,
+                          "   \033[1;37mSpawned By :\033[0m ", "                ",
+                          st->lineage[0] ? st->lineage : "(unknown)", "\033[1;33m", content_w);
+
+    char start_buf[64] = "unknown";
+    if (st->start_sec > 0) {
+        time_t t = (time_t)st->start_sec;
+        struct tm tm_info;
+        localtime_r(&t, &tm_info);
+        strftime(start_buf, sizeof(start_buf), "%Y-%m-%d %H:%M:%S", &tm_info);
+    }
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "   \033[1;37mPID / PPID :\033[0m %d / %d (%s)   \033[1;37mPGID:\033[0m %d   \033[1;37mUser:\033[0m %s (uid %d)",
+             (int)st->pid, (int)st->ppid, st->parent_name[0] ? st->parent_name : "?",
+             (int)st->pgid, st->user, (int)st->uid);
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "   \033[1;37mStarted    :\033[0m %s   \033[1;37mNice:\033[0m %d   \033[1;37mOpen FDs:\033[0m %d (Files:%d Sock:%d Pipe:%d KQ:%d)",
+             start_buf, st->nice_val, st->fd_total, st->fd_vnode, st->fd_socket, st->fd_pipe, st->fd_kqueue);
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "   \033[1;37mCounters   :\033[0m CtxSw: %d | Faults: %d | Pageins: %d | Syscalls (Mach/Unix): %d / %d",
+             st->csw, st->faults, st->pageins, st->syscalls_mach, st->syscalls_unix);
+
+    append_detail_wrapped(body, &bcnt, 256,
+                          "   \033[1;37mExecutable :\033[0m ", "                ",
+                          st->exec_path[0] ? st->exec_path : "(restricted)", "\033[38;5;252m", content_w);
+    if (st->cwd_path[0] != '\0') {
+        append_detail_wrapped(body, &bcnt, 256,
+                              "   \033[1;37mWorking Dir:\033[0m ", "                ",
+                              st->cwd_path, "\033[38;5;250m", content_w);
+    }
+
+    // ps Output
+    if (st->ps_line_count > 0) {
+        body[bcnt++][0] = '\0';
+        snprintf(body[bcnt++], LINE_BUFFER_LEN, "  \033[1;36m📋 PS SNAPSHOT\033[0m");
+        for (int i = 0; i < st->ps_line_count && bcnt < 256; i++) {
+            append_detail_wrapped(body, &bcnt, 256, "   ", "   ", st->ps_lines[i],
+                                  (i == 0) ? "\033[1;37m" : "\033[38;5;152m", content_w);
+        }
+    }
+
+    // Command Arguments (from KERN_PROCARGS2 / procargs)
+    body[bcnt++][0] = '\0';
+    snprintf(body[bcnt++], LINE_BUFFER_LEN, "  \033[1;36m⚙️  ARGUMENTS (argc = %d)\033[0m", st->argc_val);
+    if (st->arg_line_count == 0) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN, "   \033[38;5;244m(No accessible arguments or permission denied)\033[0m");
+    } else {
+        for (int i = 0; i < st->arg_line_count && bcnt < 256; i++) {
+            append_detail_wrapped(body, &bcnt, 256, "   ", "     ", st->arg_lines[i], "\033[38;5;250m", content_w);
+        }
+    }
+
+    // Assemble final bordered popup with visible scrollable window & scrollbar
+    int view_h = max_box_h - 4; // top border, divider, footer row, bottom border
+    if (view_h < 6) view_h = 6;
+    if (view_h > bcnt && bcnt >= 6) view_h = bcnt;
+    if (view_h > 58) view_h = 58;
+
+    g_proc_detail_body_total = bcnt;
+    g_proc_detail_body_visible = view_h;
+
+    if (g_proc_detail_scroll < 0) g_proc_detail_scroll = 0;
+    int max_s = (bcnt > view_h) ? (bcnt - view_h) : 0;
+    if (g_proc_detail_scroll > max_s) g_proc_detail_scroll = max_s;
+
+    int thumb_top = -1, thumb_bot = -1;
+    if (bcnt > view_h) {
+        int thumb_h = (view_h * view_h) / bcnt;
+        if (thumb_h < 1) thumb_h = 1;
+        if (thumb_h > view_h) thumb_h = view_h;
+        thumb_top = (max_s > 0) ? (g_proc_detail_scroll * (view_h - thumb_h) + max_s / 2) / max_s : 0;
+        if (thumb_top < 0) thumb_top = 0;
+        if (thumb_top > view_h - thumb_h) thumb_top = view_h - thumb_h;
+        thumb_bot = thumb_top + thumb_h - 1;
+    }
+
+    int idx = 0;
+    char title[256];
+    snprintf(title, sizeof(title), "── 🔬 PROCESS INSPECTOR :: PID %d (%s) ", (int)st->pid, st->name);
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "╭", title, "╮", box_w, clr);
+
+    for (int i = 0; i < view_h && idx < 61; i++) {
+        int bi = g_proc_detail_scroll + i;
+        char row_content[LINE_BUFFER_LEN];
+        if (bi < bcnt) {
+            snprintf(row_content, sizeof(row_content), "%s", body[bi]);
+        } else {
+            row_content[0] = '\0';
+        }
+        pad_line_to_width(row_content, sizeof(row_content), box_w - 4);
+        bool has_thumb = (thumb_top >= 0 && i >= thumb_top && i <= thumb_bot);
+        char full_row[LINE_BUFFER_LEN];
+        snprintf(full_row, sizeof(full_row), "%s%s", row_content, has_thumb ? " \033[38;5;248m▐\033[0m" : "  ");
+        format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, full_row, box_w, clr);
+    }
+
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "├", NULL, "┤", box_w, clr);
+
+    char footer[256];
+    if (bcnt > view_h) {
+        snprintf(footer, sizeof(footer),
+                 "  \033[1;33m[↑/↓/Wheel]\033[1;37m Scroll (%d-%d/%d)   \033[1;31m[k]\033[1;37m Kill (-9)   \033[1;32m[Esc]\033[1;37m Close",
+                 g_proc_detail_scroll + 1, g_proc_detail_scroll + view_h, bcnt);
+    } else {
+        snprintf(footer, sizeof(footer),
+                 "  \033[1;31m[k]\033[1;37m Kill Process (-9)   \033[1;32m[Esc]\033[1;37m Close Inspector");
+    }
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, footer, box_w, clr);
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "╰", NULL, "╯", box_w, clr);
+
+    return idx;
+}
+
 static void get_slice_dimmed(const char *src, int start_col, int target_w, char *out, size_t out_len) {
     if (target_w <= 0 || !out || out_len == 0) {
         if (out && out_len > 0) out[0] = '\0';
@@ -1222,11 +1979,7 @@ static void get_slice_dimmed(const char *src, int start_col, int target_w, char 
             continue;
         }
         int char_len = 1, char_w = 1;
-        unsigned char c = *s;
-        if (c < 0x80) { char_len = 1; char_w = 1; }
-        else if ((c & 0xE0) == 0xC0) { char_len = s[1] ? 2 : 1; char_w = 1; }
-        else if ((c & 0xF0) == 0xE0) { char_len = (s[1] && s[2]) ? 3 : 1; char_w = 1; }
-        else if ((c & 0xF8) == 0xF0) { char_len = (s[1] && s[2] && s[3]) ? 4 : 1; char_w = 2; }
+        utf8_char_step((const char *)s, &char_len, &char_w);
 
         if (col >= start_col && col + char_w <= start_col + target_w) {
             for (int k = 0; k < char_len && s[k] && t_i < (int)sizeof(text) - 1; k++) {
@@ -1767,14 +2520,24 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         // Move cursor to home (row 1, col 1)
         fputs("\033[H", stdout);
 
-        bool has_modal = (g_show_hint || g_kill_confirm_active);
-        char modal_lines[32][LINE_BUFFER_LEN];
+        bool has_modal = (g_show_hint || g_kill_confirm_active || g_proc_detail_active);
+        char modal_lines[64][LINE_BUFFER_LEN];
         int modal_count = 0;
         int box_w = 0, pad_x = 0, pad_y = 0;
         if (g_kill_confirm_active) {
             box_w = (cols >= 74) ? 70 : (cols > 10 ? cols - 4 : cols);
             pad_x = (cols - box_w) / 2;
             modal_count = build_kill_modal(modal_lines, box_w);
+            pad_y = (visible_height - modal_count) / 2;
+        } else if (g_proc_detail_active) {
+            box_w = (cols >= 122) ? 114 : (cols > 12 ? cols - 6 : cols);
+            if (box_w < 68 && cols >= 70) box_w = 68;
+            int max_bh = visible_height - 4;
+            if (max_bh > 42) max_bh = 42;
+            if (max_bh < 16) max_bh = visible_height - 2;
+            if (max_bh < 10) max_bh = 10;
+            pad_x = (cols - box_w) / 2;
+            modal_count = build_proc_detail_modal(modal_lines, box_w, max_bh);
             pad_y = (visible_height - modal_count) / 2;
         } else if (g_show_hint) {
             box_w = (cols >= 82) ? 78 : (cols > 10 ? cols - 4 : cols);
@@ -1817,6 +2580,9 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         printf("\x1b[48;5;235m\x1b[1m");
         if (g_kill_confirm_active) {
             printf("\x1b[1;31m  ⚠️  Kill Confirm: \x1b[38;5;255mPress \x1b[1;31m[y/Enter]\x1b[38;5;255m to send SIGKILL (-9) or \x1b[1;32m[n/Esc]\x1b[38;5;255m to cancel");
+        } else if (g_proc_detail_active) {
+            printf("\x1b[1;36m  🔬 Process Inspector: \x1b[38;5;255mPID \x1b[1;33m%d\x1b[38;5;255m (%s) | \x1b[1;33m[↑/↓ / Wheel]\x1b[38;5;255m Scroll | \x1b[1;31m[k]\x1b[38;5;255m Kill (-9) | \x1b[1;32m[Esc]\x1b[38;5;255m Close",
+                   (int)g_proc_detail.pid, g_proc_detail.name);
         } else if (g_show_hint) {
             printf("\x1b[1;36m  💡 Help Active: \x1b[38;5;255mPress \x1b[1;33m'?'\x1b[38;5;255m, \x1b[1;33m[Esc]\x1b[38;5;255m, or click anywhere to close help overlay");
         } else if (g_proc_search_mode) {
@@ -1972,7 +2738,7 @@ static void print_usage(const char *prog) {
         "    <Tab> / <Shift+Tab>    Hop between sections\n"
         "    <Left> / <Right>       Cycle interface (NET) or jump between Left and Right Panes\n"
         "    <Up> / <Down> / Wheel  Navigate or scroll active list (PROC / NET / BT)\n"
-        "    <Enter> / <Space>      Toggle Socket Inspection Drawer in NET_PROC\n"
+        "    <Enter>                Open Process Inspector in PROC; toggle Socket Drawer in NET_PROC\n"
         "    s / S                  Cycle sort column in active table\n"
         "    r / R                  Reverse sort order in active table\n"
         "    t / T                  Toggle Session vs Cumulative bandwidth totals\n"
@@ -2044,6 +2810,9 @@ static double get_time_sec(void) {
 // ---------------------------------------------------------------------------
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (!setlocale(LC_CTYPE, "") || strcmp(setlocale(LC_CTYPE, NULL), "C") == 0) {
+            setlocale(LC_CTYPE, "en_US.UTF-8");
+        }
         if (parse_args(argc, argv) != 0) return 1;
 
         signal(SIGINT, handle_int);
@@ -2086,6 +2855,8 @@ int main(int argc, char **argv) {
 
         double last_metric_poll = 0.0;
         double last_bt_poll = 0.0;
+        double last_detail_poll = 0.0;
+        double last_detail_ps_poll = 0.0;
         bool first = true;
         bool need_redraw = true;
 
@@ -2117,6 +2888,15 @@ int main(int argc, char **argv) {
                 collect_cpu_gpu(&cg, currMem.used, currMem.total);
                 collect_processes(currMem.total);
                 last_metric_poll = now;
+                need_redraw = true;
+            }
+
+            // Live 0.5s telemetry refresh while Process Inspector popup is open
+            if (g_proc_detail_active && !g_kill_confirm_active && (now - last_detail_poll >= 0.5)) {
+                bool do_ps = (now - last_detail_ps_poll >= 2.0);
+                refresh_proc_detail_live(currMem.total, do_ps);
+                last_detail_poll = now;
+                if (do_ps) last_detail_ps_poll = now;
                 need_redraw = true;
             }
 
@@ -2223,6 +3003,7 @@ int main(int argc, char **argv) {
                             } else if (ch == 'y' || ch == 'Y' || ch == '\n' || ch == '\r') {
                                 if (kill(g_kill_target_pid, SIGKILL) == 0 || errno == ESRCH) {
                                     g_kill_confirm_active = false;
+                                    g_proc_detail_active = false;
                                     g_kill_error[0] = '\0';
                                     usleep(50000);
                                     collect_processes(currMem.total);
@@ -2238,6 +3019,62 @@ int main(int argc, char **argv) {
                                         char tmp[64];
                                         if (read(STDIN_FILENO, tmp, sizeof(tmp)) <= 0) break;
                                     }
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Handle Process Detail Inspector Modal
+                        if (g_proc_detail_active) {
+                            int max_s = (g_proc_detail_body_total > g_proc_detail_body_visible) ? (g_proc_detail_body_total - g_proc_detail_body_visible) : 0;
+                            if (ch == 'q' || ch == 'Q' || ch == 3) {
+                                g_running = 0;
+                            } else if (ch == 'k' || ch == 'K') {
+                                g_kill_target_pid = g_proc_detail.pid;
+                                snprintf(g_kill_target_name, sizeof(g_kill_target_name), "%s", g_proc_detail.name);
+                                g_kill_error[0] = '\0';
+                                g_kill_confirm_active = true;
+                            } else if (ch == 'r' || ch == 'R') {
+                                refresh_proc_detail_live(currMem.total, true);
+                                last_detail_poll = now;
+                                last_detail_ps_poll = now;
+                            } else if (ch == 27) {
+                                struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
+                                if (poll(&pfd2, 1, 25) > 0) {
+                                    char seq[32];
+                                    int n = (int)read(STDIN_FILENO, seq, sizeof(seq) - 1);
+                                    if (n > 0) {
+                                        seq[n] = '\0';
+                                        if (seq[0] == '[' && seq[1] == 'A') { // Up
+                                            if (g_proc_detail_scroll > 0) g_proc_detail_scroll--;
+                                        } else if (seq[0] == '[' && seq[1] == 'B') { // Down
+                                            if (g_proc_detail_scroll < max_s) g_proc_detail_scroll++;
+                                        } else if (seq[0] == '[' && seq[1] == '5' && seq[2] == '~') { // PgUp
+                                            int step = g_proc_detail_body_visible / 2;
+                                            if (step < 1) step = 1;
+                                            g_proc_detail_scroll -= step;
+                                            if (g_proc_detail_scroll < 0) g_proc_detail_scroll = 0;
+                                        } else if (seq[0] == '[' && seq[1] == '6' && seq[2] == '~') { // PgDn
+                                            int step = g_proc_detail_body_visible / 2;
+                                            if (step < 1) step = 1;
+                                            g_proc_detail_scroll += step;
+                                            if (g_proc_detail_scroll > max_s) g_proc_detail_scroll = max_s;
+                                        } else if (seq[0] == '[' && seq[1] == '<') { // SGR Mouse
+                                            int btn = 0, px = 0, py = 0;
+                                            char mode = 0;
+                                            if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M') {
+                                                if (btn == 64) {
+                                                    g_proc_detail_scroll -= 3;
+                                                    if (g_proc_detail_scroll < 0) g_proc_detail_scroll = 0;
+                                                } else if (btn == 65) {
+                                                    g_proc_detail_scroll += 3;
+                                                    if (g_proc_detail_scroll > max_s) g_proc_detail_scroll = max_s;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    g_proc_detail_active = false;
                                 }
                             }
                             continue;
@@ -2412,7 +3249,12 @@ int main(int argc, char **argv) {
                         } else if (ch == 'g' || ch == 'G') { // Toggle network chart
                             netmon_toggle_chart();
                         } else if (ch == '\n' || ch == '\r' || ch == ' ') {
-                            if (g_current_section == SEC_NET_PROC) {
+                            if (g_current_section == SEC_PROC && (ch == '\n' || ch == '\r') &&
+                                g_filtered_count > 0 && g_proc_selected >= 0 && g_proc_selected < g_filtered_count) {
+                                open_proc_detail(&g_filtered_procs[g_proc_selected], currMem.total);
+                                last_detail_poll = now;
+                                last_detail_ps_poll = now;
+                            } else if (g_current_section == SEC_NET_PROC) {
                                 netmon_toggle_drawer();
                             }
                         } else if (ch == '?' || ch == 'h' || ch == 'H') {

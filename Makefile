@@ -6,16 +6,27 @@ LDLIBS  := -framework Foundation -framework CoreServices -framework IOKit -frame
 TARGET  := xnutop
 SRC     := main.m netmon.c bluetooth.m xnu_info.m
 
+PREFIX  ?= $(HOME)/.bin
+BINDIR  ?= $(PREFIX)/compiled
+DESTDIR ?=
+
+
 .PHONY: all clean run
 
 all: $(TARGET)
 
 $(TARGET): $(SRC) netmon.h bluetooth.h xnu_info.h
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
-	ln -sf $(TARGET) xnumemtop
+	# ln -sf $(TARGET) xnumemtop
 
 run: $(TARGET)
 	./$(TARGET)
+
+
+install: all
+	install -d "$(DESTDIR)$(BINDIR)"
+	install -m 755 $(TARGET) "$(DESTDIR)$(BINDIR)/$(TARGET)"
+
 
 clean:
 	rm -f $(TARGET) xnumemtop *.o

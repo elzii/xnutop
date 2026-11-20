@@ -30,6 +30,7 @@
 #include <time.h>
 #include <math.h>
 #include <pthread.h>
+#include <wchar.h>
 
 #define CHART_MIN_SCALE 65536.0
 
@@ -134,6 +135,43 @@ static double get_time_sec(void) {
     return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
 }
 
+void utf8_char_step(const char *s, int *out_bytes, int *out_width) {
+    const unsigned char *u = (const unsigned char *)s;
+    unsigned char c = u[0];
+    if (c == 0) {
+        *out_bytes = 0;
+        *out_width = 0;
+        return;
+    }
+    if (c < 0x80) {
+        *out_bytes = 1;
+        *out_width = (c >= 0x20 && c != 0x7F) ? 1 : 0;
+        return;
+    }
+    uint32_t cp = 0;
+    int len = 1;
+    if ((c & 0xE0) == 0xC0 && u[1]) {
+        cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(u[1] & 0x3F);
+        len = 2;
+    } else if ((c & 0xF0) == 0xE0 && u[1] && u[2]) {
+        cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(u[1] & 0x3F) << 6) | (uint32_t)(u[2] & 0x3F);
+        len = 3;
+    } else if ((c & 0xF8) == 0xF0 && u[1] && u[2] && u[3]) {
+        cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(u[1] & 0x3F) << 12) | ((uint32_t)(u[2] & 0x3F) << 6) | (uint32_t)(u[3] & 0x3F);
+        len = 4;
+    } else {
+        *out_bytes = 1;
+        *out_width = 0;
+        return;
+    }
+    int w = wcwidth((wchar_t)cp);
+    if (w < 0) {
+        w = (cp >= 0x1F000) ? 2 : 1;
+    }
+    *out_bytes = len;
+    *out_width = w;
+}
+
 int term_display_width(const char *s) {
     int width = 0;
     while (*s) {
@@ -148,22 +186,11 @@ int term_display_width(const char *s) {
             }
             continue;
         }
-        unsigned char c = (unsigned char)*s;
-        if (c < 0x80) {
-            width++;
-            s++;
-        } else if ((c & 0xE0) == 0xC0) {
-            width += 1;
-            s += (s[1] ? 2 : 1);
-        } else if ((c & 0xF0) == 0xE0) {
-            width += 1;
-            s += (s[1] && s[2] ? 3 : 1);
-        } else if ((c & 0xF8) == 0xF0) {
-            width += 2;
-            s += (s[1] && s[2] && s[3] ? 4 : 1);
-        } else {
-            s++;
-        }
+        int bytes = 1, w = 0;
+        utf8_char_step(s, &bytes, &w);
+        if (bytes <= 0) break;
+        width += w;
+        s += bytes;
     }
     return width;
 }
