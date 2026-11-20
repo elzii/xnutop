@@ -42,7 +42,10 @@
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Full-Screen 3-Column Info Screen (`i` toggle)**: Left (`💾 RAM`, `📟 GPU`, `🅰️ CPU`, `🌐 NETWORK`, `🔋 BATTERY`), Middle (white-header `💻 SYSTEM`), and Right (`⏏️ USB`) with full-column-width color banners (`pad_info_col_line`), powered natively via IOKit (`cols >= 180` 3-col, `120..179` 2-col, `< 120` stacked), with `▐` overflow scrollbar.
+- **Full-Screen 2-Page, 3-Column Info Screen (`i` toggle, `<` / `>` pages)**:
+  - **Page `< 1/2 >`**: Left (`💾 RAM`, `📟 GPU`, `🅰️ CPU`, `🌐 NETWORK`, `🔋 BATTERY`), Middle (white-header `💻 SYSTEM`), and Right (`#FE256D` `🚀 IBOOT` + `⏏️ USB`).
+  - **Page `< 2/2 >`**: Left (`💾 STORAGE & NVME`, `⚡ POWER & PMU`), Middle (`🧬 KERNEL & VM ENGINE`, `🎛️ HID & SENSORS`), and Right (`🖥️ DISPLAYS & AGX`, `🔊 AUDIO & PORTS`).
+  - Powered natively via Mach/IOKit/Metal/CoreGraphics/CoreAudio (`cols >= 180` 3-col, `120..179` 2-col, `< 120` stacked), with full-column-width color banners (`pad_info_col_line` supporting 256-color and 24-bit truecolor) and `▐` overflow scrollbar.
 
 ---
 
@@ -55,9 +58,9 @@
   - Side-by-side dual-pane dashboard compositor (`left_w + 3 + right_w == cols`), dimmed-background modal overlay renderer, and 3-column `xnu_info` screen renderer (`render_info_screen`).
   - Viewport scrollbars (`\x1b[38;5;248m▐`), mouse wheel scrolling, and pinned bottom status bar renderer.
 - **`xnu_info.m` / `xnu_info.h`**:
-  - Standalone (`main()`) and embedded (`-DXNU_INFO_EMBEDDED`) hardware & network info engine.
-  - Exposes `xnu_info_run_with_callback`, `xnu_info_run_dual_with_callback`, and `xnu_info_run_tri_with_callback`.
-  - Native frameworks with zero child processes: Mach VM (`RAM`), Metal + `AGXAccelerator` (`GPU`), `host_processor_info` (`CPU`), `SystemConfiguration`/`getifaddrs` + `NSURLSession` (`NETWORK`), IOKit `IOUSBHostDevice` (`⏏️ USB`), IOKit `AppleSmartBattery` (`🔋 BATTERY`), and filtered IOKit `Root` + `IODeviceTree` (`product`, `chosen`, `iBoot` timing, `pram`/`vram`, `defaults`, `options` `IODTNVRAM`, `cpus` + `pmgr` DVFS per-core sparklines `⣀⡠⠔⠊⠉⠑⢄`, and decoded `carveout-memory-map` visualization under `💻 SYSTEM`).
+  - Standalone (`main()`) and embedded (`-DXNU_INFO_EMBEDDED`) 2-page hardware, firmware, kernel & network info engine.
+  - Exposes `xnu_info_run_with_callback`, `xnu_info_run_dual_with_callback`, `xnu_info_run_tri_with_callback`, and `xnu_info_run_pages_with_callback`.
+  - Native frameworks with zero child processes: Mach VM (`RAM`, `KERNEL & VM`), Metal + `AGXAccelerator` (`GPU`, `DISPLAYS & AGX`), `host_processor_info` (`CPU`), `SystemConfiguration`/`getifaddrs` + `NSURLSession` (`NETWORK`), IOKit `IOUSBHostDevice` (`⏏️ USB`), `AppleSmartBattery` (`🔋 BATTERY`), `IODeviceTree` (`💻 SYSTEM` + `🚀 IBOOT` `DRTB` profiler & breadcrumbs), `AppleEmbeddedNVMeController`/`IOBlockStorageDriver`/`getmntinfo` (`💾 STORAGE & NVME`), `IOPMrootDomain` (`⚡ POWER & PMU`), `IOHIDEventService` (`🎛️ HID & SENSORS`), and `CoreGraphics`/`CoreAudio`/`IOThunderboltController`/`ANEHWDevice` (`🖥️ DISPLAYS & AGX`, `🔊 AUDIO & PORTS`).
 - **`netmon.c` / `netmon.h`**:
   - Asynchronous network monitoring engine.
   - Background worker thread collecting network interfaces via `getifaddrs`, bandwidth rates via sysctl routing socket queries.
@@ -68,7 +71,7 @@
   - Scans paired and nearby Bluetooth devices, monitors RSSI changes, classifies device classes (Keyboards, Trackpads, Watches, Audio, Phones).
   - Thread-safe table renderer with sorting, `▐` scrollbar, and signal bar formatting.
 - **`Makefile`**:
-  - Builds the binary `xnutop` with Clang (`cc -std=c99 -Wall -Wextra -O2 -DXNU_INFO_EMBEDDED`), linking `Foundation`, `CoreServices`, `IOKit`, `CoreFoundation`, `IOBluetooth`, `SystemConfiguration`, `Metal`, and `pthread`.
+  - Builds the binary `xnutop` with Clang (`cc -std=c99 -Wall -Wextra -O2 -DXNU_INFO_EMBEDDED`), linking `Foundation`, `CoreServices`, `IOKit`, `CoreFoundation`, `IOBluetooth`, `SystemConfiguration`, `Metal`, `CoreGraphics`, `CoreAudio`, and `pthread`.
   - Compiles `main.m`, `netmon.c`, `bluetooth.m`, and `xnu_info.m`.
 - **`TRANSCRIPT.md`**:
   - Human-readable chronological log of the complete agentic development process.
@@ -117,7 +120,8 @@ When modifying this codebase, **always adhere to the following strict convention
 | `Enter` | Proc / Net Proc | In `PROC`: open Process Inspector modal; in `NET_PROC`: toggle detailed socket drawer |
 | `/` | Proc | Enter incremental process search mode (query & matches highlighted in red) |
 | `k` / `K` | Proc / Inspector | Open `kill -9` (`SIGKILL`) confirmation dialog for selected / inspected PID |
-| `i` / `I` | Global / Info | Toggle full-screen 3-column `xnu_info` hardware/network/USB/battery/system view |
+| `i` / `I` | Global / Info | Toggle full-screen 2-page, 3-column `xnu_info` dashboard |
+| `<` / `>` | Info | Switch Info page (`< 1/2 >` ⇋ `< 2/2 >`); `←` / `→` also supported in Info mode |
 | `t` / `T` | Net Proc | Toggle session bandwidth totals vs lifetime interface totals |
 | `?` | Global | Toggle centered Help overlay modal (dimmed background) |
 | `Esc` | Modals / Info | Close Help, Kill Confirm, Process Inspector, Search, or return from Info screen |
@@ -148,4 +152,4 @@ The agent **MUST ALWAYS** execute the following update procedure:
 - **Interactive Process Controls**: Added `/` incremental process search in bold red, `k` `SIGKILL` (`kill -9`) confirmation modal, and `<Enter>` **Process Inspector** modal with spawn lineage (`PPID` chain), `KERN_PROCARGS2` / `procargs` argument parsing, `ps` snapshot, and 0.5s live CPU / Apple Silicon `AGXAccelerator` GPU / MEM bars & Braille history graphs.
 - **Scrollbars & Mouse Scrolling**: Added `\x1b[38;5;248m▐` scrollbars and mouse-wheel support to `PROC`, `NET_PROC`, `BLUETOOTH`, Process Inspector, and `Info`.
 - **UTF-8 Display Width Precision**: Added `setlocale(LC_CTYPE, ...)` + `wcwidth`-backed `utf8_char_step` (including `U+FE0F` variation selector-16 handling) in `netmon.c` and shared across `pad_line_to_width`, `get_slice_dimmed`, and modal wrappers.
-- **3-Column `xnu_info` Integration (`i`)**: Integrated `xnu_info.m` with Left (`RAM`, `GPU`, `CPU`, `NETWORK`, `🔋 BATTERY`), Middle (white-header `💻 SYSTEM`), and Right (`⏏️ USB`) columns using full-column-width section banners (`pad_info_col_line`). Powered natively by IOKit (`IOUSBHostDevice`, `AppleSmartBattery`, `IODeviceTree` including `options`/`IODTNVRAM`, `iBoot` stage timings, `pram`/`vram`, `cpus` + `pmgr` DVFS per-core live sparklines `⣀⡠⠔⠊⠉⠑⢄`, and decoded `carveout-memory-map` visualization), responsive collapse for narrower terminals, and overflow scrollbar support.
+- **2-Page, 3-Column `xnu_info` Integration (`i`, `<` / `>`)**: Integrated `xnu_info.m` with Page 1 (`RAM`/`GPU`/`CPU`/`NETWORK`/`🔋 BATTERY` | white `💻 SYSTEM` | `#FE256D` `🚀 IBOOT` + `⏏️ USB`) and Page 2 (`💾 STORAGE & NVME` + `⚡ POWER & PMU` | `🧬 KERNEL & VM ENGINE` + `🎛️ HID & SENSORS` | `🖥️ DISPLAYS & AGX` + `🔊 AUDIO & PORTS`), full-column-width banners (including 24-bit truecolor), decoded `DRTB` boot profiler & breadcrumbs, `IODeviceTree:/chosen` properties, `gpu-core-count` `CFNumber` fix, responsive collapse, and overflow scrollbar support.

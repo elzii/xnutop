@@ -104,7 +104,8 @@ static bool g_once = false;
 
 static bool g_show_info = false;
 static pthread_mutex_t g_info_mutex = PTHREAD_MUTEX_INITIALIZER;
-static char g_info_col_bufs[3][32768] = {{0}};
+static char g_info_pages[2][3][32768] = {{{0}}};
+static int  g_info_page = 0;
 static volatile bool g_info_loading = false;
 static int  g_info_scroll = 0;
 static int  g_info_total_lines = 0;
@@ -2616,21 +2617,27 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
 }
 
 // ---------------------------------------------------------------------------
-// Info Screen (xnu_info 3-column integration triggered by 'i')
+// Info Screen (xnu_info 2-page x 3-column integration triggered by 'i')
 // ---------------------------------------------------------------------------
-static void on_xnu_info_tri_progress(const char *col1_text, const char *col2_text, const char *col3_text, void *ctx) {
+static void on_xnu_info_pages_progress(
+    const char *p1_c1, const char *p1_c2, const char *p1_c3,
+    const char *p2_c1, const char *p2_c2, const char *p2_c3,
+    void *ctx) {
     (void)ctx;
     pthread_mutex_lock(&g_info_mutex);
-    snprintf(g_info_col_bufs[0], sizeof(g_info_col_bufs[0]), "%s", col1_text ? col1_text : "");
-    snprintf(g_info_col_bufs[1], sizeof(g_info_col_bufs[1]), "%s", col2_text ? col2_text : "");
-    snprintf(g_info_col_bufs[2], sizeof(g_info_col_bufs[2]), "%s", col3_text ? col3_text : "");
+    snprintf(g_info_pages[0][0], sizeof(g_info_pages[0][0]), "%s", p1_c1 ? p1_c1 : "");
+    snprintf(g_info_pages[0][1], sizeof(g_info_pages[0][1]), "%s", p1_c2 ? p1_c2 : "");
+    snprintf(g_info_pages[0][2], sizeof(g_info_pages[0][2]), "%s", p1_c3 ? p1_c3 : "");
+    snprintf(g_info_pages[1][0], sizeof(g_info_pages[1][0]), "%s", p2_c1 ? p2_c1 : "");
+    snprintf(g_info_pages[1][1], sizeof(g_info_pages[1][1]), "%s", p2_c2 ? p2_c2 : "");
+    snprintf(g_info_pages[1][2], sizeof(g_info_pages[1][2]), "%s", p2_c3 ? p2_c3 : "");
     pthread_mutex_unlock(&g_info_mutex);
     g_need_render = 1;
 }
 
 static void *info_worker_thread(void *arg) {
     (void)arg;
-    xnu_info_run_tri_with_callback(on_xnu_info_tri_progress, NULL);
+    xnu_info_run_pages_with_callback(on_xnu_info_pages_progress, NULL);
     pthread_mutex_lock(&g_info_mutex);
     g_info_loading = false;
     pthread_mutex_unlock(&g_info_mutex);
@@ -2645,9 +2652,9 @@ static void start_info_collection(void) {
         return;
     }
     g_info_loading = true;
-    g_info_col_bufs[0][0] = '\0';
-    g_info_col_bufs[1][0] = '\0';
-    g_info_col_bufs[2][0] = '\0';
+    for (int p = 0; p < 2; p++) {
+        for (int c = 0; c < 3; c++) g_info_pages[p][c][0] = '\0';
+    }
     g_info_scroll = 0;
     pthread_mutex_unlock(&g_info_mutex);
 
@@ -2692,8 +2699,8 @@ static void copy_info_slice(const char *ptr, int len, char *out, size_t out_sz) 
 }
 
 static void pad_info_col_line(char *line, size_t maxlen, int target_w) {
-    // Expand full-background section headers (\x1b[48;5;...m ... \x1b[0m) to span full column width
-    if (strncmp(line, "\033[48;5;", 7) == 0) {
+    // Expand full-background section headers (\x1b[48;5;...m or \x1b[48;2;...m ... \x1b[0m) to span full column width
+    if (strncmp(line, "\033[48;5;", 7) == 0 || strncmp(line, "\033[48;2;", 7) == 0) {
         char *reset = strstr(line, "\033[0m");
         if (reset && reset[4] == '\0') {
             while (reset > line && reset[-1] == ' ') {
@@ -2718,11 +2725,15 @@ static void pad_info_col_line(char *line, size_t maxlen, int target_w) {
 }
 
 static void render_info_screen(int cols, int rows) {
+    int page = g_info_page;
+    if (page < 0) page = 0;
+    if (page > 1) page = 1;
+
     pthread_mutex_lock(&g_info_mutex);
     char copy_c1[32768], copy_c2[32768], copy_c3[32768];
-    snprintf(copy_c1, sizeof(copy_c1), "%s", g_info_col_bufs[0]);
-    snprintf(copy_c2, sizeof(copy_c2), "%s", g_info_col_bufs[1]);
-    snprintf(copy_c3, sizeof(copy_c3), "%s", g_info_col_bufs[2]);
+    snprintf(copy_c1, sizeof(copy_c1), "%s", g_info_pages[page][0]);
+    snprintf(copy_c2, sizeof(copy_c2), "%s", g_info_pages[page][1]);
+    snprintf(copy_c3, sizeof(copy_c3), "%s", g_info_pages[page][2]);
     bool loading = g_info_loading;
     pthread_mutex_unlock(&g_info_mutex);
 
@@ -2860,16 +2871,30 @@ static void render_info_screen(int cols, int rows) {
         }
     }
 
-    printf("\033[%d;1H", rows);
-    printf("\x1b[48;5;235m\x1b[1m");
+    char left_bar[512];
     if (has_sb) {
-        printf("\x1b[1;36m  ℹ️  XNU_INFO%s (%d-%d/%d) \x1b[38;5;255m[i / Esc] Return | [↑/↓/PgUp/PgDn/Wheel] Scroll | [r] Refresh | [q] Quit",
-               loading ? " (loading...)" : "",
-               g_info_scroll + 1, g_info_scroll + visible_height, total_lines);
+        snprintf(left_bar, sizeof(left_bar),
+                 "\033[1;36m  ℹ️  XNU_INFO%s (%d-%d/%d) \033[38;5;255m[i/Esc] Return | [</>] Page | [↑/↓/PgUp/PgDn/Wheel] Scroll | [r] Refresh | [q] Quit",
+                 loading ? " (loading...)" : "",
+                 g_info_scroll + 1, g_info_scroll + visible_height, total_lines);
     } else {
-        printf("\x1b[1;36m  ℹ️  XNU_INFO%s \x1b[38;5;255m[i / Esc] Return to xnutop | [↑/↓ / Wheel] Scroll | [r] Refresh | [q] Quit",
-               loading ? " (loading...)" : ":");
+        snprintf(left_bar, sizeof(left_bar),
+                 "\033[1;36m  ℹ️  XNU_INFO%s \033[38;5;255m[i/Esc] Return | [</>] Page | [↑/↓/Wheel] Scroll | [r] Refresh | [q] Quit",
+                 loading ? " (loading...)" : ":");
     }
+    char right_badge[64];
+    snprintf(right_badge, sizeof(right_badge), "\033[1;36m< %d/2 > \033[0m", page + 1);
+    int lw = term_display_width(left_bar);
+    int rw = term_display_width(right_badge);
+    int gap = cols - lw - rw;
+    if (gap < 1) gap = 1;
+
+    printf("\033[%d;1H", rows);
+    fputs("\x1b[48;5;235m\x1b[1m", stdout);
+    fputs(left_bar, stdout);
+    for (int i = 0; i < gap; i++) putchar(' ');
+    fputs("\x1b[48;5;235m", stdout);
+    fputs(right_badge, stdout);
     fputs("\x1b[K\x1b[0m", stdout);
     fflush(stdout);
 }
@@ -3113,6 +3138,18 @@ int main(int argc, char **argv) {
                                 g_need_render = 1;
                             } else if (ch == 'r' || ch == 'R') {
                                 start_info_collection();
+                            } else if (ch == '<' || ch == ',') {
+                                if (g_info_page > 0) {
+                                    g_info_page--;
+                                    g_info_scroll = 0;
+                                    g_need_render = 1;
+                                }
+                            } else if (ch == '>' || ch == '.') {
+                                if (g_info_page < 1) {
+                                    g_info_page++;
+                                    g_info_scroll = 0;
+                                    g_need_render = 1;
+                                }
                             } else if (ch == 27) {
                                 struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
                                 if (poll(&pfd2, 1, 25) > 0) {
@@ -3125,6 +3162,10 @@ int main(int argc, char **argv) {
                                             if (g_info_scroll > 0) g_info_scroll--;
                                         } else if (seq[0] == '[' && seq[1] == 'B') {
                                             if (g_info_scroll < max_s) g_info_scroll++;
+                                        } else if (seq[0] == '[' && seq[1] == 'D') {
+                                            if (g_info_page > 0) { g_info_page--; g_info_scroll = 0; g_need_render = 1; }
+                                        } else if (seq[0] == '[' && seq[1] == 'C') {
+                                            if (g_info_page < 1) { g_info_page++; g_info_scroll = 0; g_need_render = 1; }
                                         } else if (seq[0] == '[' && seq[1] == '5' && seq[2] == '~') {
                                             g_info_scroll -= g_info_visible_lines;
                                             if (g_info_scroll < 0) g_info_scroll = 0;
