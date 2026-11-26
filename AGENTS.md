@@ -16,27 +16,26 @@
 │                                                        XNUTOP                                                          │
 ├──────────────────────────────────────────────────────┬─────────────────────────────────────────────────────────────────┤
 │                     LEFT PANE                        │                           RIGHT PANE                            │
-│                  (System Monitor)                    │                        (Network Monitor)                        │
+│                 (Meters & Graphs)                    │                      (Scrollable Tables)                        │
 ├──────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────┤
-│ 💽 Volumes :: Disk Monitor                          │ 🌐 NET :: Bandwidth Monitor                                     │
-│   • APFS/HFS Volume sizes, used/free, sparkbars      │   • Upload/Download graph (braille) & rate stats box            │
-│                                                      │   • Live interface switching (en0, en7, lo0, bridge0, utun0)    │
+│ 💽 Volumes :: Disk Monitor                          │ 🔶 PROC :: Processes Monitor (~45% height)                      │
+│   • APFS/HFS Volume sizes, used/free, sparkbars      │   • CPU%, MEM%, Memory Bytes, PID, Process Name                 │
+│                                                      │   • '/' Search (red), 'k' Kill (-9), 'Enter' Inspect            │
 │ 🧠 Memory :: RAM Monitor                             ├─────────────────────────────────────────────────────────────────┤
-│   • Breakdown: TOTAL, USED, AVAILABLE, CACHED, FREE  │ 📡 NET :: Network Processes & Sockets                           │
+│   • Breakdown: TOTAL, USED, AVAILABLE, CACHED, FREE  │ 📡 NET :: Network Processes & Sockets (~38% height)             │
 │   • Mach vm_statistics64 + Darwin sysctl hw.memsize  │   • Sockets (libproc PROC_PIDLISTFDS), CONN, DOWN/s, UP/s       │
 │                                                      │   • Bidirectional Activity Meter (IN ↹ OUT)                     │
 │ 🟪 CPU :: Core Usage Monitor                         ├─────────────────────────────────────────────────────────────────┤
-│   • TOTAL CPU, Core breakdown (P-cores / E-cores)    │ 🌀 BLUETOOTH :: Nearby Devices                                  │
+│   • TOTAL CPU, Core breakdown (P-cores / E-cores)    │ 🌀 BLUETOOTH :: Nearby Devices (~17% height)                    │
 │   • Temperature color coding, CPU usage color scales │   • Native IOBluetoothDeviceInquiry scanner                     │
 │   • GPU utilization, wattage, and shared RAM         │   • Signal RSSI meter (████ -55dBm), Status, MAC addresses      │
 │                                                      │   • Extends dynamically to bottom of right pane                 │
 │ 🟣 CPU :: Activity Graph (hidden unless --graph-cpu) │                                                                 │
 │   • 60-second Unicode braille activity graph         │                                                                 │
 │                                                      │                                                                 │
-│ 🔶 PROC :: Processes Monitor                         │                                                                 │
-│   • CPU%, MEM%, Memory Bytes, PID, Process Name      │                                                                 │
-│   • '/' Search (red), 'k' Kill (-9), 'Enter' Inspect │                                                                 │
-│   • Expands vertically to bottom with ▐ scrollbar    │                                                                 │
+│ 🌐 NET :: Bandwidth Monitor                          │                                                                 │
+│   • Upload/Download graph (braille) & rate stats box │                                                                 │
+│   • Live interface switching (en0, en7, lo0, utun0)  │                                                                 │
 ├──────────────────────────────────────────────────────┴─────────────────────────────────────────────────────────────────┤
 │ 💡 Pinned Status Bar: [Tab] Section | [←/→] Panes | [↑/↓] Select | [/] Search | [k] Kill | [i] Info | [?] Help | [q]   │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -91,14 +90,14 @@ When modifying this codebase, **always adhere to the following strict convention
    - Total width: `left_w + 3 + right_w == cols`.
 2. Every line in the left and right buffers **must be passed through `pad_line_to_width`** (which safely clamps and pads to the exact column width).
 3. Any character string formatting and slicing (`pad_line_to_width`, `get_slice_dimmed`, `append_detail_wrapped`) MUST use `utf8_char_step` / `term_display_width` (`wcwidth` after UTF-8 `LC_CTYPE` locale setup, plus `U+FE0F` emoji presentation detection) rather than `strlen` or byte heuristics, ensuring wide emojis (`❎`, `⏏️`, `🅰️`, `ℹ️`), Braille (`⣿`), bullets (`●`), and arrows (`▲`/`▼`) never shift panel borders or wrap lines.
-4. Omit `[ACTIVE]` text badges from section headers; active styling (`48;5;250m` + `◀`) indicates focus.
+4. Omit `[ACTIVE]` text badges and trailing `◀` markers from section headers; active styling (`\x1b[48;5;250;38;5;236;1m` with leading `▶`) indicates focus cleanly across terminal themes.
 5. Draw right-edge scrollbars using `\x1b[38;5;248m▐\x1b[0m` in `PROC`, `NET_PROC`, `BLUETOOTH`, Process Inspector, and overflowing `Info` screens.
 
 ### B. Table Column Alignment & Sorting Carets
 1. **Space before Sorting Caret**: Always format table column headers with a space preceding the sorting indicator (e.g. `CPU% ▼`, `DOWN/s ▼`, `STATUS ▼`).
 2. **Width Preservation**: The display width of a column header MUST remain identical whether the column is currently sorted or unsorted. Padded spaces must compensate so columns do not shift left or right when sorting is toggled.
 3. **No Bottom Separator on Terminal Lists**:
-   - Both `🔶 PROC :: Processes Monitor` (bottom of Left Pane) and `🌀 BLUETOOTH :: Nearby Devices` (bottom of Right Pane) must omit bottom separator rules. They dynamically expand to display as many rows as the terminal height allows down to row `rows - 1`.
+   - `🌀 BLUETOOTH :: Nearby Devices` (bottom of Right Pane) omits its bottom separator rule and expands dynamically to row `rows - 1`. Right-pane tables share vertical space at ~45% `PROC`, ~38% `NET_PROC`, and ~17% `BLUETOOTH`.
 
 ### C. Polling & Event Loop Decoupling
 1. **Zero UI Blocking**: Network polling (`netmon`) and Bluetooth scanning (`bluetooth`) run on dedicated background threads.

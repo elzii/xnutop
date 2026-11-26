@@ -1063,7 +1063,7 @@ int netmon_render_chart_lines(char lines[7][1024], int width) {
     format_iec_bytes(up_tot, sizeof(up_tot), (double)disp_tx);
 
     char info_lines[7][256];
-    make_box_top(info_lines[0], sizeof(info_lines[0]), "▲ upload", 8, CLR_RED, BOX_INNER_W);
+    make_box_top(info_lines[0], sizeof(info_lines[0]), "△ upload", 8, CLR_RED, BOX_INNER_W);
 
     char row1[128], raw1[128];
     snprintf(row1, sizeof(row1), "%s▲%s %-9s %s%-13s%s", CLR_RED, CLR_RESET, up_rate, CLR_MUTED, up_bits, CLR_RESET);
@@ -1087,7 +1087,7 @@ int netmon_render_chart_lines(char lines[7][1024], int width) {
     snprintf(raw5, sizeof(raw5), "Total: %-18s", down_tot);
     make_box_row(info_lines[5], sizeof(info_lines[5]), row5, term_display_width(raw5), BOX_INNER_W);
 
-    make_box_bottom(info_lines[6], sizeof(info_lines[6]), "▼ download", 10, CLR_GREEN, BOX_INNER_W);
+    make_box_bottom(info_lines[6], sizeof(info_lines[6]), "▽ download", 10, CLR_GREEN, BOX_INNER_W);
 
     int samples = graph_w * 2;
     double *data_rx = calloc((size_t)samples, sizeof(double));
