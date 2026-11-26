@@ -120,6 +120,7 @@ static char g_kill_target_name[128] = {0};
 static char g_kill_error[128] = {0};
 
 static bool g_proc_detail_active = false;
+static bool g_show_statusline = true;
 static bool g_zoomed = false;
 static SectionIndex g_zoom_section = SEC_PROC;
 
@@ -1293,7 +1294,7 @@ static int build_help_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
 
     format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "├", NULL, "┤", box_w, clr);
 
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "  \033[1;36m⌨️  NAVIGATION & SHORTCUT KEYS\033[0m", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "  \033[1;36m🎹 NAVIGATION & SHORTCUT KEYS\033[0m", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Tab / Shift+Tab]\033[0m  Hop section forward / backward", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[← / →]\033[0m            Cycle active network interface / Switch pane", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[↑ / ↓ / Wheel]\033[0m    Select & scroll table rows (PROC / NET / BT)", box_w, clr);
@@ -1301,7 +1302,7 @@ static int build_help_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[s] / [r]\033[0m          Cycle sort column / Reverse sort direction (▲ / ▼)", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[c / m / p / n]\033[0m    Quick sort: CPU/Conn (c), Mem (m), PID/Type (p), Name", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Enter] / [z]\033[0m      Inspect item (PROC/NET/BT) / Zoom pane fullscreen", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[t] / [i] / [q]\033[0m    Toggle Net Totals / System Info (xnu_info) / Quit", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[t] / [L] / [i]\033[0m    Net Totals / Toggle Status Bar / System Info", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "        \033[1;37mPress \033[1;33m'?'\033[1;37m, \033[1;33m[Esc]\033[1;37m, or click anywhere to close this popup\033[0m", box_w, clr);
 
@@ -1957,7 +1958,7 @@ static int build_proc_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, i
 
     // Command Arguments (from KERN_PROCARGS2 / procargs)
     body[bcnt++][0] = '\0';
-    snprintf(body[bcnt++], LINE_BUFFER_LEN, "  \033[1;36m⚙️  ARGUMENTS (argc = %d)\033[0m", st->argc_val);
+    snprintf(body[bcnt++], LINE_BUFFER_LEN, "  \033[1;36m🔧 ARGUMENTS (argc = %d)\033[0m", st->argc_val);
     if (st->arg_line_count == 0) {
         snprintf(body[bcnt++], LINE_BUFFER_LEN, "   \033[38;5;244m(No accessible arguments or permission denied)\033[0m");
     } else {
@@ -2327,6 +2328,7 @@ static int build_net_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, in
     snprintf(body[bcnt++], LINE_BUFFER_LEN,
              "  \033[1;36m📈 PROCESS BANDWIDTH GRAPH\033[0m  \033[38;5;244m(PID %d • %s • %d sockets: %d EST, %d LISTEN, %d UDP)\033[0m",
              (int)rec.pid, rec.name, scnt, tcp_est, tcp_listen, udp_cnt);
+    snprintf(body[bcnt++], LINE_BUFFER_LEN, "");
 
     char chart_lines[7][1024];
     int chart_w = inner_w - 2;
@@ -2426,7 +2428,7 @@ static int build_net_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, in
     if (g_trace_ip[0] != '\0' && bcnt < 245) {
         snprintf(body[bcnt++], LINE_BUFFER_LEN, "");
         snprintf(body[bcnt++], LINE_BUFFER_LEN,
-                 "  \033[1;36m🛰️  TRACEROUTE -> %s\033[0m  \033[38;5;244m%s\033[0m",
+                 "  \033[1;36m🧭 TRACEROUTE -> %s\033[0m  \033[38;5;244m%s\033[0m",
                  g_trace_ip, g_trace_running ? "(running...)" : "(complete)");
         for (int i = 0; i < g_trace_line_count && bcnt < 252; i++) {
             append_detail_wrapped(body, &bcnt, 252, "   ", "   ", g_trace_lines[i], "\033[38;5;250m", inner_w);
@@ -2757,7 +2759,7 @@ static int build_bt_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, int
 
     // Section 4: Vendor / OUI Lookup via api.maclookup.app/v2/macs/<MAC>
     snprintf(body[bcnt++], LINE_BUFFER_LEN,
-             "  \033[1;36m🏷️  VENDOR / OUI RESOLUTION\033[0m  \033[38;5;244m(api.maclookup.app/v2/macs/%s)\033[0m",
+             "  \033[1;36m🔖 VENDOR / OUI RESOLUTION\033[0m  \033[38;5;244m(api.maclookup.app/v2/macs/%s)\033[0m",
              mac_colons);
     MacLookupEntry mac_res;
     bool have_entry = false;
@@ -2775,7 +2777,7 @@ static int build_bt_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, int
         snprintf(body[bcnt++], LINE_BUFFER_LEN,
                  "   \033[1;33m⏳ Querying api.maclookup.app...\033[0m");
     } else if (!mac_res.ok) {
-        append_detail_wrapped(body, &bcnt, 245, "   \033[1;31m⚠️  Lookup Error:\033[0m ", "                    ",
+        append_detail_wrapped(body, &bcnt, 245, "   \033[1;31m❗ Lookup Error:\033[0m ", "                   ",
                               mac_res.error_msg[0] ? mac_res.error_msg : "Request failed", "\033[38;5;245m", inner_w);
     } else if (mac_res.found) {
         snprintf(body[bcnt++], LINE_BUFFER_LEN,
@@ -2805,7 +2807,7 @@ static int build_bt_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, int
                               "\033[38;5;250m", inner_w);
     } else if (mac_res.is_private) {
         snprintf(body[bcnt++], LINE_BUFFER_LEN,
-                 "   \033[1;35m🛡️  PRIVATE / SHIELDED IEEE OUI\033[0m  \033[38;5;244m(isPrivate: true, found: false)\033[0m");
+                 "   \033[1;35m🔐 PRIVATE / SHIELDED IEEE OUI\033[0m  \033[38;5;244m(isPrivate: true, found: false)\033[0m");
         append_detail_wrapped(body, &bcnt, 245, "   ", "   ",
                               "Manufacturer opted for an IEEE Private registration; company identity is withheld from the public OUI registry.",
                               "\033[38;5;250m", inner_w);
@@ -3047,10 +3049,11 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     g_total_render_lines = 0;
 
     char hdr[LINE_BUFFER_LEN];
+    int panel_h = g_show_statusline ? (rows - 1) : rows;
+    if (panel_h < 10) panel_h = 10;
 
     if (g_zoomed) {
-        int full_h = rows - 1;
-        if (full_h < 10) full_h = 10;
+        int full_h = panel_h;
         for (int s = 0; s < SEC_COUNT; s++) {
             g_sec_start[s] = -1;
             g_sec_end[s] = -1;
@@ -3327,7 +3330,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     draw_section_header_to_buf(hdr, sizeof(hdr), SEC_BT_DEVICES, left_w);
     buf_left_line("%s", hdr);
 
-    int left_total = rows - 1;
+    int left_total = panel_h;
     int bt_avail_rows = dual_pane ? (left_total - g_left_line_count) : 10;
     if (bt_avail_rows < 4) bt_avail_rows = 4;
 
@@ -3358,7 +3361,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     // RIGHT PANE: PROC (50%) + NET Processes & Sockets (50%)
     // -----------------------------------------------------------------------
     if (dual_pane) {
-        int right_total = rows - 1;
+        int right_total = panel_h;
         if (right_total < 20) right_total = 20;
 
         int proc_sec_h = right_total / 2;
@@ -3460,7 +3463,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     // -----------------------------------------------------------------------
 render_viewport:
     if (!g_once) {
-        int visible_height = rows - 1; // Row 'rows' is reserved for locked bottom status bar
+        int visible_height = g_show_statusline ? (rows - 1) : rows; // Row 'rows' reserved for statusline only when shown
         if (visible_height < 1) visible_height = 1;
 
         if (g_total_render_lines <= visible_height) {
@@ -3558,51 +3561,57 @@ render_viewport:
             } else {
                 fputs(src_line, stdout);
             }
-            // Clear line to edge and move to next row
-            fputs("\033[K\n", stdout);
+            // Clear line to edge; omit newline on very last terminal row when statusline is hidden
+            if (!g_show_statusline && r == visible_height - 1) {
+                fputs("\033[K", stdout);
+            } else {
+                fputs("\033[K\n", stdout);
+            }
         }
 
-        // Pinned Bottom Status Bar on row 'rows' (NO trailing newline!)
-        printf("\033[%d;1H", rows);
-        char status_left[512];
-        if (g_kill_confirm_active) {
-            snprintf(status_left, sizeof(status_left),
-                     "\x1b[1;31m  ⚠️  Kill Confirm: \x1b[38;5;255mPress \x1b[1;31m[y/Enter]\x1b[38;5;255m to send SIGKILL (-9) or \x1b[1;32m[n/Esc]\x1b[38;5;255m to cancel");
-        } else if (g_proc_detail_active) {
-            snprintf(status_left, sizeof(status_left),
-                     "\x1b[1;36m  🔬 Process Inspector: \x1b[38;5;255mPID \x1b[1;33m%d\x1b[38;5;255m (%s) | \x1b[1;33m[↑/↓ / Wheel]\x1b[38;5;255m Scroll | \x1b[1;31m[k]\x1b[38;5;255m Kill (-9) | \x1b[1;32m[Esc]\x1b[38;5;255m Close",
-                     (int)g_proc_detail.pid, g_proc_detail.name);
-        } else if (g_net_detail_active) {
-            snprintf(status_left, sizeof(status_left),
-                     "\x1b[1;36m  📡 Network Inspector: \x1b[38;5;255mPID \x1b[1;33m%d\x1b[38;5;255m (%s) | \x1b[1;33m[↑/↓ / Wheel]\x1b[38;5;255m Scroll | \x1b[1;36m[t]\x1b[38;5;255m Traceroute | \x1b[1;31m[k]\x1b[38;5;255m Kill | \x1b[1;32m[Esc]\x1b[38;5;255m Close",
-                     (int)g_net_detail_pid, g_net_detail_name);
-        } else if (g_bt_detail_active) {
-            snprintf(status_left, sizeof(status_left),
-                     "\x1b[1;36m  🌀 Bluetooth Inspector: \x1b[1;33m%s\x1b[38;5;255m | \x1b[1;33m[↑/↓ / Wheel]\x1b[38;5;255m Scroll | \x1b[1;36m[r]\x1b[38;5;255m Re-query Vendor | \x1b[1;32m[Esc]\x1b[38;5;255m Close",
-                     g_bt_detail_addr);
-        } else if (g_show_hint) {
-            snprintf(status_left, sizeof(status_left),
-                     "\x1b[1;36m  💡 Help Active: \x1b[38;5;255mPress \x1b[1;33m'?'\x1b[38;5;255m, \x1b[1;33m[Esc]\x1b[38;5;255m, or click anywhere to close help overlay");
-        } else if (g_proc_search_mode) {
-            snprintf(status_left, sizeof(status_left),
-                     "\x1b[1;31m  🔍 PROC Search: \x1b[38;5;255mType filter text | \x1b[1;33m[Enter]\x1b[38;5;255m Apply | \x1b[1;33m[Backspace]\x1b[38;5;255m Delete | \x1b[1;33m[Esc]\x1b[38;5;255m Clear & Exit");
-        } else {
-            snprintf(status_left, sizeof(status_left),
-                     "\x1b[1;37m  \x1b[2mTip: \x1b[22m\x1b[38;5;255m[Tab] Section | [←/→] IF/Panes | [↑/↓] Select | [Enter] Inspect | [z] Zoom | [/] Search | [k] Kill | [i] Info | [?] Help | [q] Quit");
-        }
+        // Pinned Bottom Status Bar on row 'rows' (only when g_show_statusline is true; NO trailing newline!)
+        if (g_show_statusline) {
+            printf("\033[%d;1H", rows);
+            char status_left[512];
+            if (g_kill_confirm_active) {
+                snprintf(status_left, sizeof(status_left),
+                         " 🎹 \x1b[1m\x1b[38;5;124mKILL CONFIRM:\x1b[22m \x1b[38;5;244m[y/Enter] Send SIGKILL (-9) | [n/Esc] Cancel\x1b[39m");
+            } else if (g_proc_detail_active) {
+                snprintf(status_left, sizeof(status_left),
+                         " 🎹 \x1b[1mPROC INSPECTOR:\x1b[22m \x1b[38;5;244mPID %d (%s) | [↑/↓/Wheel] Scroll | [k] Kill (-9) | [Esc] Close\x1b[39m",
+                         (int)g_proc_detail.pid, g_proc_detail.name);
+            } else if (g_net_detail_active) {
+                snprintf(status_left, sizeof(status_left),
+                         " 🎹 \x1b[1mNET INSPECTOR:\x1b[22m \x1b[38;5;244mPID %d (%s) | [↑/↓/Wheel] Scroll | [t] Traceroute | [k] Kill | [Esc] Close\x1b[39m",
+                         (int)g_net_detail_pid, g_net_detail_name);
+            } else if (g_bt_detail_active) {
+                snprintf(status_left, sizeof(status_left),
+                         " 🎹 \x1b[1mBT INSPECTOR:\x1b[22m \x1b[38;5;244m%s | [↑/↓/Wheel] Scroll | [r] Re-query Vendor | [Esc] Close\x1b[39m",
+                         g_bt_detail_addr);
+            } else if (g_show_hint) {
+                snprintf(status_left, sizeof(status_left),
+                         " 🎹 \x1b[1mHELP:\x1b[22m \x1b[38;5;244mPress '?', [Esc], or click anywhere to close\x1b[39m");
+            } else if (g_proc_search_mode) {
+                snprintf(status_left, sizeof(status_left),
+                         " 🎹 \x1b[1m\x1b[38;5;124mSEARCH:\x1b[22m \x1b[38;5;244mType filter text | [Enter] Apply | [Backspace] Delete | [Esc] Clear\x1b[39m");
+            } else {
+                snprintf(status_left, sizeof(status_left),
+                         " 🎹 \x1b[1mBINDS:\x1b[22m \x1b[38;5;244m[Tab] Section | [←/→] IF/Panes | [↑/↓] Select | [Enter] Inspect | [z] Zoom | [/] Search | [k] Kill | [i] Info | [L] Bar | [?] Help | [q] Quit\x1b[39m");
+            }
 
-        if (g_zoomed) {
-            const char *zname = (g_zoom_section == SEC_PROC) ? "PROC"
-                              : (g_zoom_section == SEC_NET_PROC ? "NET" : "BLUETOOTH");
-            char zbadge[128];
-            snprintf(zbadge, sizeof(zbadge), "\x1b[1;31m🔍 ZOOMED :: %s ", zname);
-            int lw = term_display_width(status_left);
-            int rw = term_display_width(zbadge);
-            int gap = cols - lw - rw;
-            if (gap < 1) gap = 1;
-            printf("\x1b[48;5;235m\x1b[1m%s%*s%s\x1b[K\x1b[0m", status_left, gap, "", zbadge);
-        } else {
-            printf("\x1b[48;5;235m\x1b[1m%s\x1b[K\x1b[0m", status_left);
+            if (g_zoomed) {
+                const char *zname = (g_zoom_section == SEC_PROC) ? "PROC"
+                                  : (g_zoom_section == SEC_NET_PROC ? "NET" : "BLUETOOTH");
+                char zbadge[128];
+                snprintf(zbadge, sizeof(zbadge), "🔍 \x1b[1m\x1b[38;5;124mZOOMED :: %s\x1b[22m ", zname);
+                int lw = term_display_width(status_left);
+                int rw = term_display_width(zbadge);
+                int gap = cols - lw - rw;
+                if (gap < 1) gap = 1;
+                printf("\x1b[48;5;232m%s%*s%s\x1b[K\x1b[0m", status_left, gap, "", zbadge);
+            } else {
+                printf("\x1b[48;5;232m%s\x1b[K\x1b[0m", status_left);
+            }
         }
         fflush(stdout);
     } else {
@@ -4578,6 +4587,9 @@ int main(int argc, char **argv) {
                             if (g_current_section == SEC_BT_DEVICES) {
                                 bluetooth_set_sort(BT_SORT_ADDR);
                             }
+                        } else if (ch == 'l' || ch == 'L') { // Toggle bottom statusline
+                            g_show_statusline = !g_show_statusline;
+                            g_need_render = 1;
                         } else if (ch == 'z' || ch == 'Z') { // Toggle fullscreen tmux-style zoom for PROC / NET_PROC / BLUETOOTH
                             if (g_zoomed) {
                                 g_zoomed = false;
