@@ -16,26 +16,32 @@
 │                                                        XNUTOP                                                          │
 ├──────────────────────────────────────────────────────┬─────────────────────────────────────────────────────────────────┤
 │                     LEFT PANE                        │                           RIGHT PANE                            │
-│                 (Meters & Graphs)                    │                      (Scrollable Tables)                        │
+│         (Meters, Graphs & Bluetooth)                 │                   (50/50 Process Tables)                        │
 ├──────────────────────────────────────────────────────┼─────────────────────────────────────────────────────────────────┤
-│ 💽 Volumes :: Disk Monitor                          │ 🔶 PROC :: Processes Monitor (~45% height)                      │
+│ 💽 Volumes :: Disk Monitor                          │ 🔶 PROC :: Processes Monitor (50% height)                       │
 │   • APFS/HFS Volume sizes, used/free, sparkbars      │   • CPU%, MEM%, Memory Bytes, PID, Process Name                 │
-│                                                      │   • '/' Search (red), 'k' Kill (-9), 'Enter' Inspect            │
+│                                                      │   • '/' Search (red), 'k' Kill (-9), 'Enter' Inspect, 'Z' Zoom  │
 │ 🧠 Memory :: RAM Monitor                             ├─────────────────────────────────────────────────────────────────┤
-│   • Breakdown: TOTAL, USED, AVAILABLE, CACHED, FREE  │ 📡 NET :: Network Processes & Sockets (~38% height)             │
+│   • Breakdown: TOTAL, USED, AVAILABLE, CACHED, FREE  │ 📡 NET :: Network Processes & Sockets (50% height)              │
 │   • Mach vm_statistics64 + Darwin sysctl hw.memsize  │   • Sockets (libproc PROC_PIDLISTFDS), CONN, DOWN/s, UP/s       │
 │                                                      │   • Bidirectional Activity Meter (IN ↹ OUT)                     │
-│ 🟪 CPU :: Core Usage Monitor                         ├─────────────────────────────────────────────────────────────────┤
-│   • TOTAL CPU, Core breakdown (P-cores / E-cores)    │ 🌀 BLUETOOTH :: Nearby Devices (~17% height)                    │
-│   • Temperature color coding, CPU usage color scales │   • Native IOBluetoothDeviceInquiry scanner                     │
-│   • GPU utilization, wattage, and shared RAM         │   • Signal RSSI meter (████ -55dBm), Status, MAC addresses      │
-│                                                      │   • Extends dynamically to bottom of right pane                 │
+│ 🟪 CPU :: Core Usage Monitor                         │   • 'Enter' Network Inspector (graph, sockets, PTR/WHOIS/trace) │
+│   • TOTAL CPU, Core breakdown (P-cores / E-cores)    │   • 'Z' Zoom fullscreen; extends to bottom of right pane        │
+│   • Temperature color coding, CPU usage color scales │                                                                 │
+│   • GPU utilization, wattage, and shared RAM         │                                                                 │
+│                                                      │                                                                 │
 │ 🟣 CPU :: Activity Graph (hidden unless --graph-cpu) │                                                                 │
 │   • 60-second Unicode braille activity graph         │                                                                 │
 │                                                      │                                                                 │
 │ 🌐 NET :: Bandwidth Monitor                          │                                                                 │
 │   • Upload/Download graph (braille) & rate stats box │                                                                 │
 │   • Live interface switching (en0, en7, lo0, utun0)  │                                                                 │
+│                                                      │                                                                 │
+│ 🌀 BLUETOOTH :: Nearby Devices                       │                                                                 │
+│   • Native IOBluetoothDeviceInquiry scanner          │                                                                 │
+│   • Signal RSSI meter, Status, MAC addresses         │                                                                 │
+│   • 'Enter' BT Inspector (RSSI graph, Octet 0, OUI)  │                                                                 │
+│   • 'Z' Zoom fullscreen; extends to bottom of left   │                                                                 │
 ├──────────────────────────────────────────────────────┴─────────────────────────────────────────────────────────────────┤
 │ 💡 Pinned Status Bar: [Tab] Section | [←/→] Panes | [↑/↓] Select | [/] Search | [k] Kill | [i] Info | [?] Help | [q]   │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -116,7 +122,8 @@ When modifying this codebase, **always adhere to the following strict convention
 | `s` / `S` | Active Table | Cycle sort column in active table |
 | `r` / `R` | Active Table | Reverse sorting direction (`▼` Descending ⇋ `▲` Ascending) |
 | `c` / `m` / `p` / `n` | Active Table | Direct jump sort: `c` (CPU/Conn), `m` (Mem), `p` (PID/Type), `n` (Name) |
-| `Enter` | Proc / Net Proc | In `PROC`: open Process Inspector modal; in `NET_PROC`: toggle detailed socket drawer |
+| `Enter` | Proc / Net / BT | Open Inspector modal: Process Inspector (`PROC`), Network Inspector (`NET`), or Bluetooth Inspector (`BLUETOOTH`) |
+| `z` / `Z` | Proc / Net / BT | Toggle tmux-style fullscreen zoom for active table; displays red `🔍 ZOOMED :: <SECTION>` on right of status bar |
 | `/` | Proc | Enter incremental process search mode (query & matches highlighted in red) |
 | `k` / `K` | Proc / Inspector | Open `kill -9` (`SIGKILL`) confirmation dialog for selected / inspected PID |
 | `i` / `I` | Global / Info | Toggle full-screen 2-page, 3-column `xnu_info` dashboard |
