@@ -8,6 +8,7 @@
 #define NETMON_MAX_PROCS 2048
 #define NETMON_MAX_SOCKETS 64
 #define NETMON_CHART_HISTORY_LEN 1024
+#define NETMON_PROC_HIST_LEN 128
 
 typedef enum {
     NET_SORT_DOWN_RATE,
@@ -82,8 +83,14 @@ uint64_t netmon_get_disp_tx(void);
 int  term_display_width(const char *s);
 void utf8_char_step(const char *s, int *out_bytes, int *out_width);
 
+/* Process & Socket Inspection */
+bool netmon_get_selected_proc(NetProcessRecord *out);
+bool netmon_get_proc_by_pid(pid_t pid, NetProcessRecord *out);
+int  netmon_get_sockets_for_pid(pid_t pid, NetSocketDetail *out, int max_out);
+
 /* Renderers into line buffers */
 int  netmon_render_chart_lines(char lines[7][1024], int width);
+int  netmon_render_pid_chart_lines(pid_t pid, char lines[7][1024], int width);
 int  netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int scroll_offset, bool is_active);
 int  netmon_render_socket_drawer(char lines[][1024], int max_lines, int width);
 

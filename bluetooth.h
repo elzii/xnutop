@@ -5,6 +5,7 @@
 #include <sys/types.h>
 
 #define MAX_BT_DEVICES 64
+#define BT_RSSI_HIST_LEN 64
 
 typedef enum {
     BT_SORT_STATUS = 0,
@@ -21,8 +22,16 @@ typedef struct {
     char type[16];
     bool connected;
     bool in_range;
+    bool is_paired;
     int rssi; // negative dBm (e.g. -68), 0 if unknown
     double last_seen;
+    unsigned int class_of_device;
+    int battery_percent; // -1 if unknown
+    char services[256];
+    int rssi_hist[BT_RSSI_HIST_LEN];
+    int rssi_hist_count;
+    int rssi_min;
+    int rssi_max;
 } BtDeviceRecord;
 
 /* Lifecycle */
@@ -34,6 +43,8 @@ void bluetooth_cleanup(void);
 int  bluetooth_get_count(void);
 int  bluetooth_get_selected_index(void);
 bool bluetooth_is_powered_on(void);
+bool bluetooth_get_selected_device(BtDeviceRecord *out);
+bool bluetooth_get_device_by_addr(const char *addr, BtDeviceRecord *out);
 
 /* Navigation */
 void bluetooth_select_prev(void);

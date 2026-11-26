@@ -30,6 +30,8 @@
 #import <ctype.h>
 #import <locale.h>
 #import <pthread.h>
+#import <arpa/inet.h>
+#import <netdb.h>
 #include "netmon.h"
 #import "bluetooth.h"
 #include "xnu_info.h"
@@ -60,9 +62,9 @@ typedef enum {
     SEC_CPU_CORES,
     SEC_CPU_GRAPH,
     SEC_NET_CHART,
+    SEC_BT_DEVICES,
     SEC_PROC,
     SEC_NET_PROC,
-    SEC_BT_DEVICES,
     SEC_COUNT
 } SectionIndex;
 
@@ -72,9 +74,9 @@ static const char *kSectionNames[SEC_COUNT] = {
     "🟪 CPU :: Core Usage Monitor",
     "🟣 CPU :: Activity Graph",
     "🌐 NET :: Bandwidth Monitor",
+    "🌀 BLUETOOTH :: Nearby Devices",
     "🔶 PROC :: Processes Monitor",
-    "📡 NET :: Network Processes & Sockets",
-    "🌀 BLUETOOTH :: Nearby Devices"
+    "📡 NET :: Network Processes & Sockets"
 };
 
 #define MAX_CORES 64
@@ -118,6 +120,70 @@ static char g_kill_target_name[128] = {0};
 static char g_kill_error[128] = {0};
 
 static bool g_proc_detail_active = false;
+static bool g_zoomed = false;
+static SectionIndex g_zoom_section = SEC_PROC;
+
+// Network Process Inspector Modal state & async IP enrichment cache
+static bool g_net_detail_active = false;
+static pid_t g_net_detail_pid = 0;
+static char g_net_detail_name[128] = {0};
+static int g_net_detail_scroll = 0;
+static int g_net_detail_body_total = 0;
+static int g_net_detail_body_visible = 1;
+
+typedef struct {
+    char ip[64];
+    char ptr[160];
+    char org[128];
+    char cidr[64];
+    char asn[48];
+    char country[32];
+    bool loading;
+    bool done;
+} NetIpInfoEntry;
+
+#define MAX_NET_IP_CACHE 64
+static pthread_mutex_t g_net_ip_mutex = PTHREAD_MUTEX_INITIALIZER;
+static NetIpInfoEntry g_net_ip_cache[MAX_NET_IP_CACHE];
+static int g_net_ip_cache_count = 0;
+
+static pthread_mutex_t g_trace_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char g_trace_ip[64] = {0};
+static bool g_trace_running = false;
+static char g_trace_lines[16][256];
+static int g_trace_line_count = 0;
+
+// Bluetooth Device Inspector Modal state & async MAC vendor lookup cache
+static bool g_bt_detail_active = false;
+static char g_bt_detail_addr[32] = {0};
+static int g_bt_detail_scroll = 0;
+static int g_bt_detail_body_total = 0;
+static int g_bt_detail_body_visible = 1;
+
+typedef struct {
+    char mac[32];
+    bool loading;
+    bool done;
+    bool ok;
+    bool found;
+    bool is_rand;
+    bool is_private;
+    char mac_prefix[16];
+    char company[128];
+    char address[192];
+    char country[16];
+    char block_start[32];
+    char block_end[32];
+    long long block_size;
+    char block_type[32];
+    char updated[32];
+    char error_msg[96];
+} MacLookupEntry;
+
+#define MAX_MAC_CACHE 64
+static pthread_mutex_t g_mac_mutex = PTHREAD_MUTEX_INITIALIZER;
+static MacLookupEntry g_mac_cache[MAX_MAC_CACHE];
+static int g_mac_cache_count = 0;
 static int  g_proc_detail_scroll = 0;
 static int  g_proc_detail_body_total = 0;
 static int  g_proc_detail_body_visible = 20;
@@ -1234,8 +1300,8 @@ static int build_help_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[/] / [k]\033[0m          Search processes (PROC) / Kill -9 selected PID", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[s] / [r]\033[0m          Cycle sort column / Reverse sort direction (▲ / ▼)", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[c / m / p / n]\033[0m    Quick sort: CPU/Conn (c), Mem (m), PID/Type (p), Name", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Enter] / [t]\033[0m      Inspect PROC / Socket drawer (NET) / Totals", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[i] / [?] / [q]\033[0m    Toggle System Info (xnu_info) / Help / Quit", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Enter] / [z]\033[0m      Inspect item (PROC/NET/BT) / Zoom pane fullscreen", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[t] / [i] / [q]\033[0m    Toggle Net Totals / System Info (xnu_info) / Quit", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "        \033[1;37mPress \033[1;33m'?'\033[1;37m, \033[1;33m[Esc]\033[1;37m, or click anywhere to close this popup\033[0m", box_w, clr);
 
@@ -1961,6 +2027,849 @@ static int build_proc_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, i
     return idx;
 }
 
+// ---------------------------------------------------------------------------
+// Async Network Endpoint Intelligence (Reverse DNS + WHOIS + Traceroute)
+// ---------------------------------------------------------------------------
+static bool extract_ip_from_endpoint(const char *ep, char *ip_out, size_t ip_sz) {
+    if (!ep || !ep[0] || ep[0] == '*') return false;
+    if (ep[0] == '[') {
+        const char *rb = strchr(ep, ']');
+        if (!rb || rb == ep + 1) return false;
+        size_t len = (size_t)(rb - (ep + 1));
+        if (len >= ip_sz) len = ip_sz - 1;
+        memcpy(ip_out, ep + 1, len);
+        ip_out[len] = '\0';
+        return true;
+    }
+    const char *colon = strrchr(ep, ':');
+    size_t len = colon ? (size_t)(colon - ep) : strlen(ep);
+    if (len == 0 || len >= ip_sz) return false;
+    memcpy(ip_out, ep, len);
+    ip_out[len] = '\0';
+    return true;
+}
+
+static bool is_public_ip(const char *ip) {
+    if (!ip || !ip[0]) return false;
+    if (strcmp(ip, "0.0.0.0") == 0 || strcmp(ip, "::") == 0 || strcmp(ip, "::1") == 0) return false;
+    if (strncmp(ip, "127.", 4) == 0 || strncmp(ip, "10.", 3) == 0 ||
+        strncmp(ip, "192.168.", 8) == 0 || strncmp(ip, "169.254.", 8) == 0) return false;
+    if (strncmp(ip, "172.", 4) == 0) {
+        int second = atoi(ip + 4);
+        if (second >= 16 && second <= 31) return false;
+    }
+    if (strncasecmp(ip, "fe80:", 5) == 0 || strncasecmp(ip, "fc", 2) == 0 || strncasecmp(ip, "fd", 2) == 0) return false;
+    return true;
+}
+
+static void trim_ws_inplace(char *s) {
+    if (!s) return;
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
+}
+
+static void *net_ip_lookup_worker(void *arg) {
+    char *ip = (char *)arg;
+    if (!ip) return NULL;
+
+    char ptr_buf[160] = {0};
+    char org_buf[128] = {0};
+    char cidr_buf[64] = {0};
+    char asn_buf[48] = {0};
+    char ctry_buf[32] = {0};
+
+    // 1. Native Reverse DNS (PTR) via getnameinfo
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    socklen_t sslen = 0;
+    if (strchr(ip, ':')) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+        s6->sin6_family = AF_INET6;
+        if (inet_pton(AF_INET6, ip, &s6->sin6_addr) == 1) sslen = sizeof(*s6);
+    } else {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+        s4->sin_family = AF_INET;
+        if (inet_pton(AF_INET, ip, &s4->sin_addr) == 1) sslen = sizeof(*s4);
+    }
+    if (sslen > 0) {
+        char host[NI_MAXHOST] = {0};
+        if (getnameinfo((struct sockaddr *)&ss, sslen, host, sizeof(host), NULL, 0, NI_NAMEREQD) == 0) {
+            snprintf(ptr_buf, sizeof(ptr_buf), "%s", host);
+        }
+    }
+
+    // 2. Lightweight WHOIS query for Org / ASN / CIDR / Country (validate IP chars first)
+    bool ip_safe = true;
+    for (const char *p = ip; *p; p++) {
+        if (!isxdigit((unsigned char)*p) && *p != '.' && *p != ':') {
+            ip_safe = false;
+            break;
+        }
+    }
+    if (ip_safe) {
+        char cmd[160];
+        snprintf(cmd, sizeof(cmd), "whois %s 2>/dev/null", ip);
+        FILE *fp = popen(cmd, "r");
+        if (fp) {
+            char line[512];
+            int lines_read = 0;
+            while (fgets(line, sizeof(line), fp) && lines_read < 160) {
+                lines_read++;
+                if (line[0] == '#' || line[0] == '%' || line[0] == '\n') continue;
+                char *colon = strchr(line, ':');
+                if (!colon) continue;
+                *colon = '\0';
+                char *key = line;
+                char *val = colon + 1;
+                trim_ws_inplace(key);
+                trim_ws_inplace(val);
+                if (!val[0]) continue;
+                if (!org_buf[0] && (strcasecmp(key, "OrgName") == 0 || strcasecmp(key, "org-name") == 0 ||
+                                    strcasecmp(key, "owner") == 0 || strcasecmp(key, "descr") == 0 ||
+                                    strcasecmp(key, "NetName") == 0)) {
+                    snprintf(org_buf, sizeof(org_buf), "%s", val);
+                } else if (!cidr_buf[0] && (strcasecmp(key, "CIDR") == 0 || strcasecmp(key, "route") == 0 ||
+                                            strcasecmp(key, "inetnum") == 0 || strcasecmp(key, "inet6num") == 0)) {
+                    snprintf(cidr_buf, sizeof(cidr_buf), "%s", val);
+                } else if (!asn_buf[0] && (strcasecmp(key, "OriginAS") == 0 || strcasecmp(key, "origin") == 0)) {
+                    snprintf(asn_buf, sizeof(asn_buf), "%s", val);
+                } else if (!ctry_buf[0] && strcasecmp(key, "Country") == 0) {
+                    snprintf(ctry_buf, sizeof(ctry_buf), "%s", val);
+                }
+            }
+            pclose(fp);
+        }
+    }
+
+    pthread_mutex_lock(&g_net_ip_mutex);
+    for (int i = 0; i < g_net_ip_cache_count; i++) {
+        if (strcmp(g_net_ip_cache[i].ip, ip) == 0) {
+            snprintf(g_net_ip_cache[i].ptr, sizeof(g_net_ip_cache[i].ptr), "%s", ptr_buf);
+            snprintf(g_net_ip_cache[i].org, sizeof(g_net_ip_cache[i].org), "%s", org_buf);
+            snprintf(g_net_ip_cache[i].cidr, sizeof(g_net_ip_cache[i].cidr), "%s", cidr_buf);
+            snprintf(g_net_ip_cache[i].asn, sizeof(g_net_ip_cache[i].asn), "%s", asn_buf);
+            snprintf(g_net_ip_cache[i].country, sizeof(g_net_ip_cache[i].country), "%s", ctry_buf);
+            g_net_ip_cache[i].loading = false;
+            g_net_ip_cache[i].done = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_net_ip_mutex);
+    g_need_render = 1;
+    free(ip);
+    return NULL;
+}
+
+static void request_net_ip_lookup(const char *ip) {
+    if (!is_public_ip(ip)) return;
+    pthread_mutex_lock(&g_net_ip_mutex);
+    for (int i = 0; i < g_net_ip_cache_count; i++) {
+        if (strcmp(g_net_ip_cache[i].ip, ip) == 0) {
+            pthread_mutex_unlock(&g_net_ip_mutex);
+            return;
+        }
+    }
+    if (g_net_ip_cache_count >= MAX_NET_IP_CACHE) {
+        memmove(&g_net_ip_cache[0], &g_net_ip_cache[1], sizeof(NetIpInfoEntry) * (MAX_NET_IP_CACHE - 1));
+        g_net_ip_cache_count = MAX_NET_IP_CACHE - 1;
+    }
+    NetIpInfoEntry *e = &g_net_ip_cache[g_net_ip_cache_count++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->ip, sizeof(e->ip), "%s", ip);
+    e->loading = true;
+    pthread_mutex_unlock(&g_net_ip_mutex);
+
+    char *ip_copy = strdup(ip);
+    if (!ip_copy) return;
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, net_ip_lookup_worker, ip_copy) != 0) {
+        free(ip_copy);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+static void *net_traceroute_worker(void *arg) {
+    char *ip = (char *)arg;
+    if (!ip) return NULL;
+    char cmd[160];
+    snprintf(cmd, sizeof(cmd), "traceroute -n -m 10 -w 1 %s 2>&1", ip);
+    FILE *fp = popen(cmd, "r");
+    if (fp) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            trim_ws_inplace(line);
+            if (!line[0]) continue;
+            pthread_mutex_lock(&g_trace_mutex);
+            if (strcmp(g_trace_ip, ip) != 0) {
+                pthread_mutex_unlock(&g_trace_mutex);
+                break;
+            }
+            if (g_trace_line_count < 16) {
+                snprintf(g_trace_lines[g_trace_line_count++], 256, "%s", line);
+            }
+            pthread_mutex_unlock(&g_trace_mutex);
+            g_need_render = 1;
+        }
+        pclose(fp);
+    }
+    pthread_mutex_lock(&g_trace_mutex);
+    if (strcmp(g_trace_ip, ip) == 0) {
+        g_trace_running = false;
+    }
+    pthread_mutex_unlock(&g_trace_mutex);
+    g_need_render = 1;
+    free(ip);
+    return NULL;
+}
+
+static void start_net_traceroute(const char *ip) {
+    if (!is_public_ip(ip)) return;
+    for (const char *p = ip; *p; p++) {
+        if (!isxdigit((unsigned char)*p) && *p != '.' && *p != ':') return;
+    }
+    pthread_mutex_lock(&g_trace_mutex);
+    if (g_trace_running && strcmp(g_trace_ip, ip) == 0) {
+        pthread_mutex_unlock(&g_trace_mutex);
+        return;
+    }
+    snprintf(g_trace_ip, sizeof(g_trace_ip), "%s", ip);
+    g_trace_line_count = 0;
+    g_trace_running = true;
+    pthread_mutex_unlock(&g_trace_mutex);
+
+    char *ip_copy = strdup(ip);
+    if (!ip_copy) return;
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, net_traceroute_worker, ip_copy) != 0) {
+        free(ip_copy);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+static void open_net_detail(const NetProcessRecord *rec) {
+    if (!rec || rec->pid <= 0) return;
+    g_net_detail_pid = rec->pid;
+    snprintf(g_net_detail_name, sizeof(g_net_detail_name), "%s", rec->name);
+    g_net_detail_scroll = 0;
+    g_net_detail_active = true;
+
+    pthread_mutex_lock(&g_trace_mutex);
+    g_trace_ip[0] = '\0';
+    g_trace_line_count = 0;
+    g_trace_running = false;
+    pthread_mutex_unlock(&g_trace_mutex);
+
+    NetSocketDetail socks[NETMON_MAX_SOCKETS];
+    int scnt = netmon_get_sockets_for_pid(rec->pid, socks, NETMON_MAX_SOCKETS);
+    int queued = 0;
+    for (int i = 0; i < scnt && queued < 6; i++) {
+        char ip[64];
+        if (extract_ip_from_endpoint(socks[i].remote, ip, sizeof(ip)) && is_public_ip(ip)) {
+            request_net_ip_lookup(ip);
+            queued++;
+        }
+    }
+}
+
+static int build_net_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, int max_box_h) {
+    const char *clr = "\033[1;36m";
+    static char body[256][LINE_BUFFER_LEN];
+    int bcnt = 0;
+    int inner_w = box_w - 4;
+    if (inner_w < 44) inner_w = 44;
+
+    NetProcessRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    bool found_rec = netmon_get_proc_by_pid(g_net_detail_pid, &rec);
+    if (!found_rec) {
+        rec.pid = g_net_detail_pid;
+        snprintf(rec.name, sizeof(rec.name), "%s", g_net_detail_name);
+    }
+
+    NetSocketDetail socks[NETMON_MAX_SOCKETS];
+    int scnt = netmon_get_sockets_for_pid(g_net_detail_pid, socks, NETMON_MAX_SOCKETS);
+
+    int tcp_est = 0, tcp_listen = 0, udp_cnt = 0;
+    char unique_ips[8][64];
+    int unique_ip_cnt = 0;
+    for (int i = 0; i < scnt; i++) {
+        if (strncasecmp(socks[i].proto, "TCP", 3) == 0) {
+            if (strcmp(socks[i].state, "ESTABLISHED") == 0) tcp_est++;
+            else if (strcmp(socks[i].state, "LISTEN") == 0) tcp_listen++;
+        } else {
+            udp_cnt++;
+        }
+        char ip[64];
+        if (extract_ip_from_endpoint(socks[i].remote, ip, sizeof(ip)) && is_public_ip(ip)) {
+            bool dup = false;
+            for (int u = 0; u < unique_ip_cnt; u++) {
+                if (strcmp(unique_ips[u], ip) == 0) { dup = true; break; }
+            }
+            if (!dup && unique_ip_cnt < 6) {
+                snprintf(unique_ips[unique_ip_cnt++], 64, "%s", ip);
+                request_net_ip_lookup(ip);
+            }
+        }
+    }
+
+    // Section 1: Per-Process Live Bandwidth Graph (7-row dual-horizon Braille + boxed stats)
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "  \033[1;36m📈 PROCESS BANDWIDTH GRAPH\033[0m  \033[38;5;244m(PID %d • %s • %d sockets: %d EST, %d LISTEN, %d UDP)\033[0m",
+             (int)rec.pid, rec.name, scnt, tcp_est, tcp_listen, udp_cnt);
+
+    char chart_lines[7][1024];
+    int chart_w = inner_w - 2;
+    if (chart_w < 44) chart_w = 44;
+    int clines = netmon_render_pid_chart_lines(rec.pid, chart_lines, chart_w);
+    for (int i = 0; i < clines && bcnt < 250; i++) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN, "%s", chart_lines[i]);
+    }
+    snprintf(body[bcnt++], LINE_BUFFER_LEN, "");
+
+    // Section 2: Active Sockets & Connections (moved from inline drawer, clean modal-framed table)
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "  \033[1;36m🔌 ACTIVE SOCKETS & CONNECTIONS\033[0m  \033[38;5;244m(%d total)\033[0m", scnt);
+    if (scnt == 0) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[38;5;245mNo active TCP/UDP sockets reported for PID %d.\033[0m", (int)rec.pid);
+    } else {
+        int addr_w = (inner_w - 26) / 2;
+        if (addr_w < 20) addr_w = 20;
+        if (addr_w > 34) addr_w = 34;
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[1;37m%-5s %-*s %-*s %-12s\033[0m",
+                 "PROTO", addr_w, "LOCAL ADDRESS", addr_w, "REMOTE ADDRESS", "STATE");
+        char rule[512] = {0};
+        int roff = 0;
+        int rule_len = 5 + 1 + addr_w + 1 + addr_w + 1 + 12;
+        if (rule_len > inner_w - 3) rule_len = inner_w - 3;
+        for (int i = 0; i < rule_len && roff < (int)sizeof(rule) - 4; i++) {
+            roff += snprintf(rule + roff, sizeof(rule) - (size_t)roff, "─");
+        }
+        snprintf(body[bcnt++], LINE_BUFFER_LEN, "   \033[38;5;240m%s\033[0m", rule);
+
+        for (int i = 0; i < scnt && bcnt < 200; i++) {
+            const NetSocketDetail *sd = &socks[i];
+            const char *st_clr = "\033[38;5;245m";
+            if (strcmp(sd->state, "ESTABLISHED") == 0) st_clr = "\033[1;32m";
+            else if (strcmp(sd->state, "LISTEN") == 0) st_clr = "\033[1;36m";
+            else if (strstr(sd->state, "WAIT") || strstr(sd->state, "SYN")) st_clr = "\033[1;33m";
+            snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                     "   \033[38;5;117m%-5s\033[0m \033[38;5;250m%-*.*s\033[0m \033[38;5;221m%-*.*s\033[0m %s%-12.12s\033[0m",
+                     sd->proto,
+                     addr_w, addr_w, sd->local,
+                     addr_w, addr_w, sd->remote,
+                     st_clr, sd->state);
+        }
+    }
+    snprintf(body[bcnt++], LINE_BUFFER_LEN, "");
+
+    // Section 3: Remote Endpoint Intelligence (Reverse DNS PTR + WHOIS Org/ASN/CIDR/Country)
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "  \033[1;36m🌍 REMOTE ENDPOINT INTELLIGENCE\033[0m  \033[38;5;244m(Reverse DNS + WHOIS)\033[0m");
+    if (unique_ip_cnt == 0) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[38;5;245mNo external public remote IPs currently connected.\033[0m");
+    } else {
+        pthread_mutex_lock(&g_net_ip_mutex);
+        for (int u = 0; u < unique_ip_cnt && bcnt < 230; u++) {
+            NetIpInfoEntry *found = NULL;
+            for (int c = 0; c < g_net_ip_cache_count; c++) {
+                if (strcmp(g_net_ip_cache[c].ip, unique_ips[u]) == 0) {
+                    found = &g_net_ip_cache[c];
+                    break;
+                }
+            }
+            if (!found || found->loading) {
+                snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                         "   \033[1;33m%-18s\033[0m \033[38;5;245mResolving PTR & WHOIS...\033[0m", unique_ips[u]);
+            } else {
+                char meta[384] = {0};
+                size_t moff = 0;
+                if (found->ptr[0]) {
+                    moff += (size_t)snprintf(meta + moff, sizeof(meta) - moff, "PTR: %s", found->ptr);
+                }
+                if (found->org[0]) {
+                    moff += (size_t)snprintf(meta + moff, sizeof(meta) - moff, "%sOrg: %s", moff ? "  |  " : "", found->org);
+                }
+                if (found->asn[0]) {
+                    moff += (size_t)snprintf(meta + moff, sizeof(meta) - moff, "%s%s", moff ? "  |  " : "", found->asn);
+                }
+                if (found->cidr[0]) {
+                    moff += (size_t)snprintf(meta + moff, sizeof(meta) - moff, "%sCIDR: %s", moff ? "  |  " : "", found->cidr);
+                }
+                if (found->country[0]) {
+                    moff += (size_t)snprintf(meta + moff, sizeof(meta) - moff, "%s[%s]", moff ? " " : "", found->country);
+                }
+                if (!meta[0]) snprintf(meta, sizeof(meta), "(no PTR / WHOIS record returned)");
+                char pfx[96];
+                snprintf(pfx, sizeof(pfx), "   \033[1;33m%-18s\033[0m ", unique_ips[u]);
+                append_detail_wrapped(body, &bcnt, 232, pfx, "                      ", meta, "\033[38;5;252m", inner_w);
+            }
+        }
+        pthread_mutex_unlock(&g_net_ip_mutex);
+    }
+
+    // Section 4: Optional On-Demand Traceroute ([t])
+    pthread_mutex_lock(&g_trace_mutex);
+    if (g_trace_ip[0] != '\0' && bcnt < 245) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN, "");
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "  \033[1;36m🛰️  TRACEROUTE -> %s\033[0m  \033[38;5;244m%s\033[0m",
+                 g_trace_ip, g_trace_running ? "(running...)" : "(complete)");
+        for (int i = 0; i < g_trace_line_count && bcnt < 252; i++) {
+            append_detail_wrapped(body, &bcnt, 252, "   ", "   ", g_trace_lines[i], "\033[38;5;250m", inner_w);
+        }
+    }
+    pthread_mutex_unlock(&g_trace_mutex);
+
+    int view_h = max_box_h - 4;
+    if (view_h < 8) view_h = 8;
+    if (view_h > 48) view_h = 48;
+    if (bcnt < view_h) view_h = bcnt;
+
+    g_net_detail_body_total = bcnt;
+    g_net_detail_body_visible = view_h;
+    int max_scroll = (bcnt > view_h) ? (bcnt - view_h) : 0;
+    if (g_net_detail_scroll > max_scroll) g_net_detail_scroll = max_scroll;
+    if (g_net_detail_scroll < 0) g_net_detail_scroll = 0;
+
+    int thumb_top = -1, thumb_bot = -1;
+    if (bcnt > view_h) {
+        int thumb_h = (view_h * view_h) / bcnt;
+        if (thumb_h < 1) thumb_h = 1;
+        if (thumb_h > view_h) thumb_h = view_h;
+        thumb_top = (max_scroll > 0) ? (g_net_detail_scroll * (view_h - thumb_h) + max_scroll / 2) / max_scroll : 0;
+        if (thumb_top < 0) thumb_top = 0;
+        if (thumb_top > view_h - thumb_h) thumb_top = view_h - thumb_h;
+        thumb_bot = thumb_top + thumb_h - 1;
+    }
+
+    int idx = 0;
+    char title[256];
+    snprintf(title, sizeof(title), "── 📡 NETWORK INSPECTOR :: %s (PID %d) ", rec.name, (int)rec.pid);
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "╭", title, "╮", box_w, clr);
+
+    for (int r = 0; r < view_h && idx < 61; r++) {
+        int bi = g_net_detail_scroll + r;
+        char row_content[LINE_BUFFER_LEN];
+        snprintf(row_content, sizeof(row_content), "%s", (bi < bcnt) ? body[bi] : "");
+        pad_line_to_width(row_content, sizeof(row_content), box_w - 4);
+        bool has_thumb = (thumb_top >= 0 && r >= thumb_top && r <= thumb_bot);
+        char framed[LINE_BUFFER_LEN];
+        snprintf(framed, sizeof(framed), "%s%s", row_content, has_thumb ? " \033[38;5;248m▐\033[0m" : "  ");
+        format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, framed, box_w, clr);
+    }
+
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "├", NULL, "┤", box_w, clr);
+    char footer[256];
+    if (bcnt > view_h) {
+        snprintf(footer, sizeof(footer),
+                 "  \033[1;33m[↑/↓/Wheel]\033[1;37m Scroll (%d-%d/%d)   \033[1;36m[t]\033[1;37m Traceroute   \033[1;31m[k]\033[1;37m Kill (-9)   \033[1;32m[Esc]\033[1;37m Close",
+                 g_net_detail_scroll + 1, g_net_detail_scroll + view_h, bcnt);
+    } else {
+        snprintf(footer, sizeof(footer),
+                 "  \033[1;36m[t]\033[1;37m Traceroute   \033[1;31m[k]\033[1;37m Kill Process (-9)   \033[1;32m[Esc]\033[1;37m Close Inspector");
+    }
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, footer, box_w, clr);
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "╰", NULL, "╯", box_w, clr);
+    return idx;
+}
+
+// ---------------------------------------------------------------------------
+// Async Bluetooth MAC Vendor Lookup (https://api.maclookup.app/v2/macs/<MAC>)
+// ---------------------------------------------------------------------------
+static void normalize_mac_colons(const char *in, char *out, size_t out_sz) {
+    size_t i = 0;
+    for (; in && in[i] && i < out_sz - 1; i++) {
+        char c = in[i];
+        if (c == '-') c = ':';
+        out[i] = (char)tolower((unsigned char)c);
+    }
+    out[i] = '\0';
+}
+
+static void start_mac_vendor_lookup(const char *raw_mac, bool force_refresh) {
+    char mac[32];
+    normalize_mac_colons(raw_mac, mac, sizeof(mac));
+    if (!mac[0]) return;
+
+    pthread_mutex_lock(&g_mac_mutex);
+    MacLookupEntry *slot = NULL;
+    for (int i = 0; i < g_mac_cache_count; i++) {
+        if (strcasecmp(g_mac_cache[i].mac, mac) == 0) {
+            slot = &g_mac_cache[i];
+            if (!force_refresh && (slot->loading || slot->done)) {
+                pthread_mutex_unlock(&g_mac_mutex);
+                return;
+            }
+            break;
+        }
+    }
+    if (!slot) {
+        if (g_mac_cache_count >= MAX_MAC_CACHE) {
+            memmove(&g_mac_cache[0], &g_mac_cache[1], sizeof(MacLookupEntry) * (MAX_MAC_CACHE - 1));
+            g_mac_cache_count = MAX_MAC_CACHE - 1;
+        }
+        slot = &g_mac_cache[g_mac_cache_count++];
+    }
+    memset(slot, 0, sizeof(*slot));
+    snprintf(slot->mac, sizeof(slot->mac), "%s", mac);
+    slot->loading = true;
+    pthread_mutex_unlock(&g_mac_mutex);
+
+    NSString *macStr = [NSString stringWithUTF8String:mac];
+    NSString *urlStr = [NSString stringWithFormat:@"https://api.maclookup.app/v2/macs/%@", macStr];
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return;
+
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 6.0;
+    cfg.timeoutIntervalForResource = 8.0;
+    NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+
+    NSURLSessionDataTask *task = [sess dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        (void)resp;
+        MacLookupEntry res;
+        memset(&res, 0, sizeof(res));
+        snprintf(res.mac, sizeof(res.mac), "%s", [macStr UTF8String]);
+        res.done = true;
+        res.loading = false;
+
+        if (err || !data) {
+            res.ok = false;
+            snprintf(res.error_msg, sizeof(res.error_msg), "%s",
+                     err ? [[err localizedDescription] UTF8String] : "Empty response");
+        } else {
+            NSError *jerr = nil;
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jerr];
+            if (!jerr && [obj isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *d = (NSDictionary *)obj;
+                res.ok = [d[@"success"] boolValue];
+                res.found = [d[@"found"] boolValue];
+                res.is_rand = [d[@"isRand"] boolValue];
+                res.is_private = [d[@"isPrivate"] boolValue];
+                if ([d[@"macPrefix"] isKindOfClass:[NSString class]])
+                    snprintf(res.mac_prefix, sizeof(res.mac_prefix), "%s", [d[@"macPrefix"] UTF8String]);
+                if ([d[@"company"] isKindOfClass:[NSString class]])
+                    snprintf(res.company, sizeof(res.company), "%s", [d[@"company"] UTF8String]);
+                if ([d[@"address"] isKindOfClass:[NSString class]])
+                    snprintf(res.address, sizeof(res.address), "%s", [d[@"address"] UTF8String]);
+                if ([d[@"country"] isKindOfClass:[NSString class]])
+                    snprintf(res.country, sizeof(res.country), "%s", [d[@"country"] UTF8String]);
+                if ([d[@"blockStart"] isKindOfClass:[NSString class]])
+                    snprintf(res.block_start, sizeof(res.block_start), "%s", [d[@"blockStart"] UTF8String]);
+                if ([d[@"blockEnd"] isKindOfClass:[NSString class]])
+                    snprintf(res.block_end, sizeof(res.block_end), "%s", [d[@"blockEnd"] UTF8String]);
+                if ([d[@"blockSize"] isKindOfClass:[NSNumber class]])
+                    res.block_size = [d[@"blockSize"] longLongValue];
+                if ([d[@"blockType"] isKindOfClass:[NSString class]])
+                    snprintf(res.block_type, sizeof(res.block_type), "%s", [d[@"blockType"] UTF8String]);
+                if ([d[@"updated"] isKindOfClass:[NSString class]])
+                    snprintf(res.updated, sizeof(res.updated), "%s", [d[@"updated"] UTF8String]);
+            } else {
+                res.ok = false;
+                snprintf(res.error_msg, sizeof(res.error_msg), "Invalid JSON from api.maclookup.app");
+            }
+        }
+
+        pthread_mutex_lock(&g_mac_mutex);
+        for (int i = 0; i < g_mac_cache_count; i++) {
+            if (strcasecmp(g_mac_cache[i].mac, res.mac) == 0) {
+                g_mac_cache[i] = res;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_mac_mutex);
+        g_need_render = 1;
+        [sess finishTasksAndInvalidate];
+    }];
+    [task resume];
+}
+
+static void open_bt_detail(const BtDeviceRecord *dev) {
+    if (!dev || !dev->address[0]) return;
+    snprintf(g_bt_detail_addr, sizeof(g_bt_detail_addr), "%s", dev->address);
+    g_bt_detail_scroll = 0;
+    g_bt_detail_active = true;
+    start_mac_vendor_lookup(dev->address, false);
+}
+
+static int build_bt_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, int max_box_h) {
+    const char *clr = "\033[1;36m";
+    static char body[256][LINE_BUFFER_LEN];
+    int bcnt = 0;
+    int inner_w = box_w - 4;
+    if (inner_w < 44) inner_w = 44;
+
+    BtDeviceRecord dev;
+    memset(&dev, 0, sizeof(dev));
+    dev.battery_percent = -1;
+    if (!bluetooth_get_device_by_addr(g_bt_detail_addr, &dev)) {
+        snprintf(dev.address, sizeof(dev.address), "%s", g_bt_detail_addr);
+        snprintf(dev.name, sizeof(dev.name), "%s", g_bt_detail_addr);
+        snprintf(dev.type, sizeof(dev.type), "DEVICE");
+    }
+
+    char mac_colons[32];
+    normalize_mac_colons(dev.address, mac_colons, sizeof(mac_colons));
+    char mac_upper[32];
+    for (size_t i = 0; i < sizeof(mac_upper) - 1 && mac_colons[i]; i++) {
+        mac_upper[i] = (char)toupper((unsigned char)mac_colons[i]);
+        mac_upper[i + 1] = '\0';
+    }
+    if (!mac_colons[0]) mac_upper[0] = '\0';
+
+    // Section 1: Device Overview
+    const char *status_str = dev.connected ? "\033[1;32mCONNECTED\033[0m"
+                           : (dev.in_range ? "\033[1;33mNEARBY\033[0m" : "\033[38;5;245mPAIRED\033[0m");
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "  \033[1;36m🌀 DEVICE OVERVIEW\033[0m");
+    char bat_str[64] = "\033[38;5;244mN/A\033[0m";
+    if (dev.battery_percent >= 0) {
+        const char *bclr = (dev.battery_percent >= 50) ? "\033[1;32m" : (dev.battery_percent >= 20 ? "\033[1;33m" : "\033[1;31m");
+        snprintf(bat_str, sizeof(bat_str), "%s%d%%\033[0m", bclr, dev.battery_percent);
+    }
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "   \033[1;37mName:\033[0m \033[1;37m%-28.28s\033[0m  \033[1;37mType:\033[0m \033[1;36m%-10s\033[0m  \033[1;37mStatus:\033[0m %s",
+             dev.name, dev.type, status_str);
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "   \033[1;37mMAC: \033[0m \033[1;33m%-28s\033[0m  \033[1;37mCoD: \033[0m \033[38;5;250m0x%06X\033[0m    \033[1;37mBattery:\033[0m %s",
+             mac_upper, dev.class_of_device, bat_str);
+    if (dev.services[0]) {
+        append_detail_wrapped(body, &bcnt, 240, "   \033[1;37mSDP: \033[0m ", "         ", dev.services, "\033[38;5;250m", inner_w);
+    }
+    snprintf(body[bcnt++], LINE_BUFFER_LEN, "");
+
+    // Section 2: Large Signal Strength (RSSI) Braille Graph (4 rows, -100 dBm to -20 dBm)
+    const char *qual = "\033[38;5;244mNO SIGNAL\033[0m";
+    const char *sig_clr = "\033[38;5;244m";
+    if (dev.rssi < 0) {
+        if (dev.rssi >= -55) { qual = "\033[1;32mEXCELLENT\033[0m"; sig_clr = "\033[1;32m"; }
+        else if (dev.rssi >= -70) { qual = "\033[1;32mGOOD\033[0m"; sig_clr = "\033[1;32m"; }
+        else if (dev.rssi >= -82) { qual = "\033[1;33mFAIR\033[0m"; sig_clr = "\033[1;33m"; }
+        else { qual = "\033[1;31mWEAK\033[0m"; sig_clr = "\033[1;31m"; }
+    }
+    if (dev.rssi < 0) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "  \033[1;36m📶 SIGNAL STRENGTH (RSSI)\033[0m  %s%d dBm\033[0m [%s]   \033[38;5;244mMin: %d dBm  Max: %d dBm  (%d samples)\033[0m",
+                 sig_clr, dev.rssi, qual, dev.rssi_min, dev.rssi_max, dev.rssi_hist_count);
+    } else {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "  \033[1;36m📶 SIGNAL STRENGTH (RSSI)\033[0m  [%s]   \033[38;5;244m(Device out of active RSSI inquiry range)\033[0m",
+                 qual);
+    }
+
+    int g_cols = inner_w - 18;
+    if (g_cols > BT_RSSI_HIST_LEN / 2) g_cols = BT_RSSI_HIST_LEN / 2;
+    if (g_cols < 20) g_cols = 20;
+    const char *y_lbls[4] = { "-20 dBm", "-47 dBm", "-73 dBm", "-100dBm" };
+    int pad_samples = g_cols * 2 - dev.rssi_hist_count;
+    if (pad_samples < 0) pad_samples = 0;
+
+    for (int row = 0; row < 4; row++) {
+        char gline[LINE_BUFFER_LEN];
+        int goff = snprintf(gline, sizeof(gline), "   \033[38;5;244m%7s %s\033[0m ",
+                            y_lbls[row], (row == 3) ? "┴" : "┤");
+        int row_hi = (4 - row) * 4;     // 16, 12, 8, 4
+        int row_lo = (3 - row) * 4;     // 12,  8, 4, 0
+        for (int c = 0; c < g_cols; c++) {
+            int s1 = c * 2;
+            int s2 = c * 2 + 1;
+            int h[2] = {0, 0};
+            int r_val = 0;
+            for (int k = 0; k < 2; k++) {
+                int s = (k == 0) ? s1 : s2;
+                int hi = s - pad_samples;
+                if (hi >= 0 && hi < dev.rssi_hist_count) {
+                    int rssi = dev.rssi_hist[hi];
+                    if (rssi < -100) rssi = -100;
+                    if (rssi > -20) rssi = -20;
+                    r_val = rssi;
+                    int lvl16 = (int)round(((double)(rssi + 100) / 80.0) * 16.0);
+                    if (lvl16 < 1) lvl16 = 1;
+                    if (lvl16 >= row_hi) h[k] = 4;
+                    else if (lvl16 <= row_lo) h[k] = 0;
+                    else h[k] = lvl16 - row_lo;
+                }
+            }
+            if (s1 < pad_samples && s2 < pad_samples) {
+                goff += snprintf(gline + goff, sizeof(gline) - (size_t)goff,
+                                 "%s", (row == 3) ? "\033[38;5;238m─" : " ");
+            } else if (h[0] == 0 && h[1] == 0) {
+                goff += snprintf(gline + goff, sizeof(gline) - (size_t)goff,
+                                 "%s", (row == 3) ? "\033[38;5;240m⣀" : " ");
+            } else {
+                const char *cclr = (r_val >= -65) ? "\033[1;32m" : (r_val >= -80 ? "\033[1;33m" : "\033[1;31m");
+                goff += snprintf(gline + goff, sizeof(gline) - (size_t)goff, "%s", cclr);
+                append_braille(gline, sizeof(gline), h[0], h[1]);
+                goff = (int)strlen(gline);
+            }
+        }
+        snprintf(gline + goff, sizeof(gline) - (size_t)goff, "\033[0m");
+        snprintf(body[bcnt++], LINE_BUFFER_LEN, "%s", gline);
+    }
+    snprintf(body[bcnt++], LINE_BUFFER_LEN, "");
+
+    // Section 3: Octet 0 Bit Analysis (U/L & I/G Bits)
+    unsigned int octet0 = 0;
+    bool has_octet0 = (sscanf(mac_colons, "%x", &octet0) == 1);
+    if (has_octet0) {
+        int ul_bit = (octet0 >> 1) & 1;
+        int ig_bit = octet0 & 1;
+        char bits_str[16];
+        for (int b = 7; b >= 0; b--) {
+            bits_str[7 - b] = ((octet0 >> b) & 1) ? '1' : '0';
+        }
+        bits_str[8] = '\0';
+
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "  \033[1;36m🧬 OCTET 0 BIT ANALYSIS (U/L & I/G)\033[0m   \033[38;5;244mFirst Octet: \033[1;37m0x%02X = %s₂\033[0m",
+                 octet0 & 0xFF, bits_str);
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[38;5;244m[B7:%c] [B6:%c] [B5:%c] [B4:%c] [B3:%c] [B2:%c]\033[0m  %s[U/L(B1):%d]\033[0m  %s[I/G(B0):%d]\033[0m",
+                 bits_str[0], bits_str[1], bits_str[2], bits_str[3], bits_str[4], bits_str[5],
+                 ul_bit ? "\033[1;33m" : "\033[1;32m", ul_bit,
+                 ig_bit ? "\033[1;35m" : "\033[1;36m", ig_bit);
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[1;37m• Bit 1 (U/L) = %d:\033[0m %s",
+                 ul_bit,
+                 ul_bit ? "\033[1;33mLocally Administered Address (LAA)\033[0m \033[38;5;245m— manual, virtualized, or randomized (2nd hex digit 2/6/A/E)\033[0m"
+                        : "\033[1;32mUniversally Administered Address (UAA)\033[0m \033[38;5;245m— globally assigned IEEE OUI hardware address\033[0m");
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[1;37m• Bit 0 (I/G) = %d:\033[0m %s",
+                 ig_bit,
+                 ig_bit ? "\033[1;35mMulticast / Group\033[0m \033[38;5;245m— broadcast/group delivery\033[0m"
+                        : "\033[1;36mUnicast\033[0m \033[38;5;245m— point-to-point destination delivery\033[0m");
+        snprintf(body[bcnt++], LINE_BUFFER_LEN, "");
+    }
+
+    // Section 4: Vendor / OUI Lookup via api.maclookup.app/v2/macs/<MAC>
+    snprintf(body[bcnt++], LINE_BUFFER_LEN,
+             "  \033[1;36m🏷️  VENDOR / OUI RESOLUTION\033[0m  \033[38;5;244m(api.maclookup.app/v2/macs/%s)\033[0m",
+             mac_colons);
+    MacLookupEntry mac_res;
+    bool have_entry = false;
+    pthread_mutex_lock(&g_mac_mutex);
+    for (int i = 0; i < g_mac_cache_count; i++) {
+        if (strcasecmp(g_mac_cache[i].mac, mac_colons) == 0) {
+            mac_res = g_mac_cache[i];
+            have_entry = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mac_mutex);
+
+    if (!have_entry || mac_res.loading) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[1;33m⏳ Querying api.maclookup.app...\033[0m");
+    } else if (!mac_res.ok) {
+        append_detail_wrapped(body, &bcnt, 245, "   \033[1;31m⚠️  Lookup Error:\033[0m ", "                    ",
+                              mac_res.error_msg[0] ? mac_res.error_msg : "Request failed", "\033[38;5;245m", inner_w);
+    } else if (mac_res.found) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[1;32m✔ Registered IEEE OUI Vendor\033[0m");
+        append_detail_wrapped(body, &bcnt, 245, "   \033[1;37mCompany:    \033[0m", "               ",
+                              mac_res.company, "\033[1;32m", inner_w);
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[1;37mMAC Prefix: \033[0m\033[1;33m%-10s\033[0m  \033[1;37mBlock Type:\033[0m \033[1;36m%-8s\033[0m  \033[1;37mCountry:\033[0m \033[1;37m%s\033[0m",
+                 mac_res.mac_prefix[0] ? mac_res.mac_prefix : "—",
+                 mac_res.block_type[0] ? mac_res.block_type : "—",
+                 mac_res.country[0] ? mac_res.country : "—");
+        if (mac_res.block_start[0] || mac_res.block_end[0]) {
+            snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                     "   \033[1;37mBlock Range:\033[0m \033[38;5;250m%s – %s\033[0m  \033[38;5;244m(%lld addrs • Updated: %s)\033[0m",
+                     mac_res.block_start, mac_res.block_end, mac_res.block_size,
+                     mac_res.updated[0] ? mac_res.updated : "—");
+        }
+        if (mac_res.address[0]) {
+            append_detail_wrapped(body, &bcnt, 245, "   \033[1;37mAddress:    \033[0m", "               ",
+                                  mac_res.address, "\033[38;5;250m", inner_w);
+        }
+    } else if (mac_res.is_rand) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[1;33m🔒 LOCALLY ADMINISTERED / RANDOMIZED MAC\033[0m  \033[38;5;244m(isRand: true, found: false)\033[0m");
+        append_detail_wrapped(body, &bcnt, 245, "   ", "   ",
+                              "No IEEE OUI registrant exists. U/L bit marks this address as locally administered (privacy-randomized or manually/virtually assigned).",
+                              "\033[38;5;250m", inner_w);
+    } else if (mac_res.is_private) {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[1;35m🛡️  PRIVATE / SHIELDED IEEE OUI\033[0m  \033[38;5;244m(isPrivate: true, found: false)\033[0m");
+        append_detail_wrapped(body, &bcnt, 245, "   ", "   ",
+                              "Manufacturer opted for an IEEE Private registration; company identity is withheld from the public OUI registry.",
+                              "\033[38;5;250m", inner_w);
+    } else {
+        snprintf(body[bcnt++], LINE_BUFFER_LEN,
+                 "   \033[38;5;245m❓ INDETERMINATE / PRIVATELY ASSIGNED\033[0m  \033[38;5;244m(found: false, isRand: false, isPrivate: false)\033[0m");
+        append_detail_wrapped(body, &bcnt, 245, "   ", "   ",
+                              "No public IEEE OUI assignment found. Many Apple peripherals (Keyboards, Trackpads, AirPods) and BLE devices use private or unregistered hardware ranges.",
+                              "\033[38;5;250m", inner_w);
+    }
+
+    int view_h = max_box_h - 4;
+    if (view_h < 8) view_h = 8;
+    if (view_h > 48) view_h = 48;
+    if (bcnt < view_h) view_h = bcnt;
+
+    g_bt_detail_body_total = bcnt;
+    g_bt_detail_body_visible = view_h;
+    int max_scroll = (bcnt > view_h) ? (bcnt - view_h) : 0;
+    if (g_bt_detail_scroll > max_scroll) g_bt_detail_scroll = max_scroll;
+    if (g_bt_detail_scroll < 0) g_bt_detail_scroll = 0;
+
+    int thumb_top = -1, thumb_bot = -1;
+    if (bcnt > view_h) {
+        int thumb_h = (view_h * view_h) / bcnt;
+        if (thumb_h < 1) thumb_h = 1;
+        if (thumb_h > view_h) thumb_h = view_h;
+        thumb_top = (max_scroll > 0) ? (g_bt_detail_scroll * (view_h - thumb_h) + max_scroll / 2) / max_scroll : 0;
+        if (thumb_top < 0) thumb_top = 0;
+        if (thumb_top > view_h - thumb_h) thumb_top = view_h - thumb_h;
+        thumb_bot = thumb_top + thumb_h - 1;
+    }
+
+    int idx = 0;
+    char title[256];
+    snprintf(title, sizeof(title), "── 🌀 BLUETOOTH INSPECTOR :: %s (%s) ", dev.name, mac_upper);
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "╭", title, "╮", box_w, clr);
+
+    for (int r = 0; r < view_h && idx < 61; r++) {
+        int bi = g_bt_detail_scroll + r;
+        char row_content[LINE_BUFFER_LEN];
+        snprintf(row_content, sizeof(row_content), "%s", (bi < bcnt) ? body[bi] : "");
+        pad_line_to_width(row_content, sizeof(row_content), box_w - 4);
+        bool has_thumb = (thumb_top >= 0 && r >= thumb_top && r <= thumb_bot);
+        char framed[LINE_BUFFER_LEN];
+        snprintf(framed, sizeof(framed), "%s%s", row_content, has_thumb ? " \033[38;5;248m▐\033[0m" : "  ");
+        format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, framed, box_w, clr);
+    }
+
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "├", NULL, "┤", box_w, clr);
+    char footer[256];
+    if (bcnt > view_h) {
+        snprintf(footer, sizeof(footer),
+                 "  \033[1;33m[↑/↓/Wheel]\033[1;37m Scroll (%d-%d/%d)   \033[1;36m[r]\033[1;37m Re-query MAC   \033[1;32m[Esc]\033[1;37m Close",
+                 g_bt_detail_scroll + 1, g_bt_detail_scroll + view_h, bcnt);
+    } else {
+        snprintf(footer, sizeof(footer),
+                 "  \033[1;36m[r]\033[1;37m Re-query Vendor API   \033[1;32m[Esc]\033[1;37m Close Inspector");
+    }
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, footer, box_w, clr);
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "╰", NULL, "╯", box_w, clr);
+    return idx;
+}
+
 static void get_slice_dimmed(const char *src, int start_col, int target_w, char *out, size_t out_len) {
     if (target_w <= 0 || !out || out_len == 0) {
         if (out && out_len > 0) out[0] = '\0';
@@ -2004,10 +2913,209 @@ static void get_slice_dimmed(const char *src, int start_col, int target_w, char 
     snprintf(out, out_len, "\033[38;5;238m%s\033[0m", text);
 }
 
+static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf) {
+    char hdr[LINE_BUFFER_LEN];
+    draw_section_header_to_buf(hdr, sizeof(hdr), SEC_PROC, target_w);
+    if (to_right_buf) buf_right_line("%s", hdr);
+    else buf_left_line("%s", hdr);
+
+    const char *ind = g_proc_sort_asc ? "▲" : "▼";
+    char pidHdr[32], nameHdr[512], cpuHdr[32], memHdr[32], memBytesHdr[32];
+
+    int pid_col_w   = 6;
+    int cpu_col_w   = 7;
+    int mem_col_w   = 7;
+    int bytes_col_w = 11;
+    int fixed_proc  = 2 + pid_col_w + 1 + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w + 2; // +2 for scrollbar
+    int name_col_w  = target_w - fixed_proc;
+    if (name_col_w < 16) name_col_w = 16;
+
+    if (g_proc_sort_col == 2) snprintf(pidHdr, sizeof(pidHdr), "PID %s ", ind);
+    else                      snprintf(pidHdr, sizeof(pidHdr), "PID   ");
+
+    if (g_proc_sort_col == 3) {
+        char raw[64];
+        snprintf(raw, sizeof(raw), "NAME %s", ind);
+        snprintf(nameHdr, sizeof(nameHdr), "%-*s", name_col_w, raw);
+    } else {
+        snprintf(nameHdr, sizeof(nameHdr), "%-*s", name_col_w, "NAME");
+    }
+
+    if (g_proc_sort_col == 0) snprintf(cpuHdr, sizeof(cpuHdr), " CPU%% %s", ind);
+    else                      snprintf(cpuHdr, sizeof(cpuHdr), "   CPU%%");
+
+    if (g_proc_sort_col == 1) snprintf(memHdr, sizeof(memHdr), " MEM%% %s", ind);
+    else                      snprintf(memHdr, sizeof(memHdr), "   MEM%%");
+
+    snprintf(memBytesHdr, sizeof(memBytesHdr), "%*s", bytes_col_w, "MEMORY");
+
+    const char *sec_clr = (g_current_section == SEC_PROC) ? "\033[1;36m" : "\033[1;37m";
+    if (to_right_buf) {
+        buf_right_line("  %s%-*s %s %*s %*s %s\033[0m",
+                       sec_clr, pid_col_w, pidHdr, nameHdr, cpu_col_w, cpuHdr, mem_col_w, memHdr, memBytesHdr);
+    } else {
+        buf_left_line("  %s%-*s %s %*s %*s %s\033[0m",
+                      sec_clr, pid_col_w, pidHdr, nameHdr, cpu_col_w, cpuHdr, mem_col_w, memHdr, memBytesHdr);
+    }
+
+    char sepStr[1024] = {0};
+    int rsoff = 0;
+    for (int i = 2; i < target_w - 2 && rsoff < (int)sizeof(sepStr) - 4; i++) {
+        rsoff += snprintf(sepStr + rsoff, sizeof(sepStr) - (size_t)rsoff, "─");
+    }
+    if (to_right_buf) {
+        buf_right_line("  %s%s\033[0m", g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m", sepStr);
+    } else {
+        buf_left_line("  %s%s\033[0m", g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m", sepStr);
+    }
+
+    int proc_avail = sec_h - 3; // header + col_hdr + sep
+    if (proc_avail < 4) proc_avail = 4;
+    g_last_proc_avail = proc_avail;
+
+    if (g_proc_follow_sel && g_filtered_count > 0) {
+        if (g_proc_selected < g_proc_scroll) {
+            g_proc_scroll = g_proc_selected;
+        }
+        if (g_proc_selected >= g_proc_scroll + proc_avail) {
+            g_proc_scroll = g_proc_selected - proc_avail + 1;
+        }
+    }
+    if (g_proc_scroll < 0) g_proc_scroll = 0;
+    if (g_proc_scroll > g_filtered_count - proc_avail) {
+        g_proc_scroll = (g_filtered_count > proc_avail) ? (g_filtered_count - proc_avail) : 0;
+    }
+
+    int proc_thumb_top = -1, proc_thumb_bot = -1;
+    if (g_filtered_count > 0) {
+        if (g_filtered_count <= proc_avail) {
+            proc_thumb_top = 0;
+            proc_thumb_bot = proc_avail - 1;
+        } else {
+            int thumb_h = (proc_avail * proc_avail) / g_filtered_count;
+            if (thumb_h < 1) thumb_h = 1;
+            if (thumb_h > proc_avail) thumb_h = proc_avail;
+            int max_s = g_filtered_count - proc_avail;
+            proc_thumb_top = (max_s > 0) ? (g_proc_scroll * (proc_avail - thumb_h) + max_s / 2) / max_s : 0;
+            if (proc_thumb_top < 0) proc_thumb_top = 0;
+            if (proc_thumb_top > proc_avail - thumb_h) proc_thumb_top = proc_avail - thumb_h;
+            proc_thumb_bot = proc_thumb_top + thumb_h - 1;
+        }
+    }
+
+    bool search_match_active = (g_search_query[0] != '\0');
+    for (int i = 0; i < proc_avail; i++) {
+        int idx = g_proc_scroll + i;
+        char line[LINE_BUFFER_LEN];
+        if (idx < g_filtered_count) {
+            ProcessEntry pe = g_filtered_procs[idx];
+            bool is_selected = (g_current_section == SEC_PROC && idx == g_proc_selected);
+            const char *row_prefix = "";
+            const char *row_suffix = "";
+            if (search_match_active) {
+                row_prefix = is_selected ? "\033[48;5;238m\033[1;31m" : "\033[1;31m";
+                row_suffix = "\033[0m";
+            } else if (is_selected) {
+                row_prefix = "\033[48;5;238m\033[1m";
+                row_suffix = "\033[0m";
+            }
+
+            snprintf(line, sizeof(line), "  %s%-*d %-*.*s %6.1f%% %6.1f%% %*s%s",
+                     row_prefix,
+                     pid_col_w, pe.pid,
+                     name_col_w, name_col_w, pe.name,
+                     pe.cpu_pct, pe.mem_pct,
+                     bytes_col_w, [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String],
+                     row_suffix);
+        } else {
+            snprintf(line, sizeof(line), "  \033[38;5;240m--\033[0m");
+        }
+        pad_line_to_width(line, sizeof(line), target_w - 2);
+        bool has_thumb = (proc_thumb_top >= 0 && i >= proc_thumb_top && i <= proc_thumb_bot);
+        if (to_right_buf) buf_right_line("%s%s", line, has_thumb ? " \033[38;5;248m▐\033[0m" : "  ");
+        else buf_left_line("%s%s", line, has_thumb ? " \033[38;5;248m▐\033[0m" : "  ");
+    }
+}
+
 static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVols, NSUInteger prevVolCount,
                        const MemoryStats *mem, const MemoryStats *prevMem,
                        CpuGpuSnapshot *cg, int cols, int rows) {
     compute_volume_trends(vols, volCount, prevVols, prevVolCount);
+
+    g_left_line_count = 0;
+    g_right_line_count = 0;
+    g_total_render_lines = 0;
+
+    char hdr[LINE_BUFFER_LEN];
+
+    if (g_zoomed) {
+        int full_h = rows - 1;
+        if (full_h < 10) full_h = 10;
+        for (int s = 0; s < SEC_COUNT; s++) {
+            g_sec_start[s] = -1;
+            g_sec_end[s] = -1;
+        }
+        g_current_section = g_zoom_section;
+        if (g_zoom_section == SEC_PROC) {
+            g_sec_start[SEC_PROC] = 0;
+            render_proc_section_lines(cols, full_h, false);
+            g_sec_end[SEC_PROC] = g_left_line_count - 1;
+        } else if (g_zoom_section == SEC_NET_PROC) {
+            g_sec_start[SEC_NET_PROC] = 0;
+            draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_PROC, cols);
+            buf_left_line("%s", hdr);
+            int net_rows = full_h - 1;
+            if (net_rows < 4) net_rows = 4;
+            int total_net_procs = netmon_get_proc_count();
+            int sel_idx = netmon_get_selected_index();
+            int visible_net_rows = net_rows - 2;
+            if (visible_net_rows < 1) visible_net_rows = 1;
+            g_last_net_visible = visible_net_rows;
+            if (g_net_follow_sel) {
+                if (sel_idx < g_net_proc_scroll) g_net_proc_scroll = sel_idx;
+                if (sel_idx >= g_net_proc_scroll + visible_net_rows) g_net_proc_scroll = sel_idx - visible_net_rows + 1;
+            }
+            if (g_net_proc_scroll < 0) g_net_proc_scroll = 0;
+            if (g_net_proc_scroll > total_net_procs - visible_net_rows) {
+                g_net_proc_scroll = (total_net_procs > visible_net_rows) ? (total_net_procs - visible_net_rows) : 0;
+            }
+            char proc_lines[128][1024];
+            int req_rows = net_rows > 128 ? 128 : net_rows;
+            int plines = netmon_render_proc_lines(proc_lines, req_rows, cols, g_net_proc_scroll, true);
+            for (int i = 0; i < plines; i++) buf_left_line("%s", proc_lines[i]);
+            g_sec_end[SEC_NET_PROC] = g_left_line_count - 1;
+        } else if (g_zoom_section == SEC_BT_DEVICES) {
+            g_sec_start[SEC_BT_DEVICES] = 0;
+            draw_section_header_to_buf(hdr, sizeof(hdr), SEC_BT_DEVICES, cols);
+            buf_left_line("%s", hdr);
+            int bt_rows = full_h - 1;
+            if (bt_rows < 4) bt_rows = 4;
+            int bt_total = bluetooth_get_count();
+            int bt_sel = bluetooth_get_selected_index();
+            int visible_bt_rows = bt_rows - 2;
+            if (visible_bt_rows < 1) visible_bt_rows = 1;
+            g_last_bt_visible = visible_bt_rows;
+            if (g_bt_follow_sel) {
+                if (bt_sel < g_bt_scroll) g_bt_scroll = bt_sel;
+                if (bt_sel >= g_bt_scroll + visible_bt_rows) g_bt_scroll = bt_sel - visible_bt_rows + 1;
+            }
+            if (g_bt_scroll < 0) g_bt_scroll = 0;
+            if (g_bt_scroll > bt_total - visible_bt_rows) {
+                g_bt_scroll = (bt_total > visible_bt_rows) ? (bt_total - visible_bt_rows) : 0;
+            }
+            char bt_lines[128][1024];
+            int req_rows = bt_rows > 128 ? 128 : bt_rows;
+            int blines = bluetooth_render_lines(bt_lines, req_rows, cols, g_bt_scroll, true);
+            for (int i = 0; i < blines; i++) buf_left_line("%s", bt_lines[i]);
+            g_sec_end[SEC_BT_DEVICES] = g_left_line_count - 1;
+        }
+        g_total_render_lines = 0;
+        for (int r = 0; r < g_left_line_count && g_total_render_lines < MAX_BUFFER_LINES; r++) {
+            snprintf(g_render_lines[g_total_render_lines++], LINE_BUFFER_LEN, "%s", g_left_lines[r]);
+            pad_line_to_width(g_render_lines[g_total_render_lines - 1], LINE_BUFFER_LEN, cols);
+        }
+        goto render_viewport;
+    }
 
     bool dual_pane = (cols >= 120);
     int left_w = dual_pane ? ((cols >= 180) ? 82 : 80) : cols;
@@ -2023,14 +3131,8 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         soff += snprintf(sepLeftStr + soff, sizeof(sepLeftStr) - soff, "─");
     }
 
-    g_left_line_count = 0;
-    g_right_line_count = 0;
-    g_total_render_lines = 0;
-
-    char hdr[LINE_BUFFER_LEN];
-
     // -----------------------------------------------------------------------
-    // LEFT PANE: System Monitor
+    // LEFT PANE: System Monitor + NET Bandwidth + BLUETOOTH
     // -----------------------------------------------------------------------
 
     // Section 0: 💽 Volumes :: Disk Monitor
@@ -2205,7 +3307,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         g_sec_end[SEC_CPU_GRAPH] = -1;
     }
 
-    // Section 4 (Left Pane Bottom): 🌐 NET :: Bandwidth Monitor
+    // Section 4 (Left Pane): 🌐 NET :: Bandwidth Monitor
     g_sec_start[SEC_NET_CHART] = g_left_line_count;
     draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_CHART, left_w);
     buf_left_line("%s", hdr);
@@ -2218,164 +3320,67 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         }
     }
     g_sec_end[SEC_NET_CHART] = g_left_line_count - 1;
+    buf_left_line("");
+
+    // Section 5 (Left Pane Bottom): 🌀 BLUETOOTH :: Nearby Devices
+    g_sec_start[SEC_BT_DEVICES] = g_left_line_count;
+    draw_section_header_to_buf(hdr, sizeof(hdr), SEC_BT_DEVICES, left_w);
+    buf_left_line("%s", hdr);
+
+    int left_total = rows - 1;
+    int bt_avail_rows = dual_pane ? (left_total - g_left_line_count) : 10;
+    if (bt_avail_rows < 4) bt_avail_rows = 4;
+
+    int bt_total = bluetooth_get_count();
+    int bt_sel = bluetooth_get_selected_index();
+    int visible_bt_rows = bt_avail_rows - 2;
+    if (visible_bt_rows < 1) visible_bt_rows = 1;
+    g_last_bt_visible = visible_bt_rows;
+    if (g_bt_follow_sel) {
+        if (bt_sel < g_bt_scroll) g_bt_scroll = bt_sel;
+        if (bt_sel >= g_bt_scroll + visible_bt_rows) g_bt_scroll = bt_sel - visible_bt_rows + 1;
+    }
+    if (g_bt_scroll < 0) g_bt_scroll = 0;
+    if (g_bt_scroll > bt_total - visible_bt_rows) {
+        g_bt_scroll = (bt_total > visible_bt_rows) ? (bt_total - visible_bt_rows) : 0;
+    }
+
+    char bt_lines[64][1024];
+    int bt_req = bt_avail_rows > 64 ? 64 : bt_avail_rows;
+    int blines = bluetooth_render_lines(bt_lines, bt_req, left_w, g_bt_scroll, g_current_section == SEC_BT_DEVICES);
+    for (int i = 0; i < blines; i++) {
+        buf_left_line("%s", bt_lines[i]);
+    }
+    // No bottom separator line for bluetooth: extends to height of window!
+    g_sec_end[SEC_BT_DEVICES] = g_left_line_count - 1;
 
     // -----------------------------------------------------------------------
-    // RIGHT PANE: All Scrollable Tables (PROC 45% + NET_PROC 38% + BT 17%)
+    // RIGHT PANE: PROC (50%) + NET Processes & Sockets (50%)
     // -----------------------------------------------------------------------
     if (dual_pane) {
         int right_total = rows - 1;
-        if (right_total < 24) right_total = 24;
+        if (right_total < 20) right_total = 20;
 
-        int proc_sec_h = (int)round((double)right_total * 0.45);
-        int net_sec_h  = (int)round((double)right_total * 0.38);
+        int proc_sec_h = right_total / 2;
         if (proc_sec_h < 8) proc_sec_h = 8;
-        if (net_sec_h < 8) net_sec_h = 8;
-        if (proc_sec_h + net_sec_h > right_total - 5) {
-            net_sec_h = right_total - 5 - proc_sec_h;
-            if (net_sec_h < 6) net_sec_h = 6;
-        }
 
-        // Section 5 (Right Pane Top, ~45%): 🔶 PROC :: Processes Monitor
+        // Section 6 (Right Pane Top, 50%): 🔶 PROC :: Processes Monitor
         g_sec_start[SEC_PROC] = g_right_line_count;
-        draw_section_header_to_buf(hdr, sizeof(hdr), SEC_PROC, right_w);
-        buf_right_line("%s", hdr);
-
-        const char *ind = g_proc_sort_asc ? "▲" : "▼";
-        char pidHdr[32], nameHdr[512], cpuHdr[32], memHdr[32], memBytesHdr[32];
-
-        int pid_col_w   = 6;
-        int cpu_col_w   = 7;
-        int mem_col_w   = 7;
-        int bytes_col_w = 11;
-        int fixed_proc  = 2 + pid_col_w + 1 + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w + 2; // +2 for scrollbar
-        int name_col_w  = right_w - fixed_proc;
-        if (name_col_w < 16) name_col_w = 16;
-
-        if (g_proc_sort_col == 2) snprintf(pidHdr, sizeof(pidHdr), "PID %s ", ind);
-        else                      snprintf(pidHdr, sizeof(pidHdr), "PID   ");
-
-        if (g_proc_sort_col == 3) {
-            char raw[64];
-            snprintf(raw, sizeof(raw), "NAME %s", ind);
-            snprintf(nameHdr, sizeof(nameHdr), "%-*s", name_col_w, raw);
-        } else {
-            snprintf(nameHdr, sizeof(nameHdr), "%-*s", name_col_w, "NAME");
-        }
-
-        if (g_proc_sort_col == 0) snprintf(cpuHdr, sizeof(cpuHdr), " CPU%% %s", ind);
-        else                      snprintf(cpuHdr, sizeof(cpuHdr), "   CPU%%");
-
-        if (g_proc_sort_col == 1) snprintf(memHdr, sizeof(memHdr), " MEM%% %s", ind);
-        else                      snprintf(memHdr, sizeof(memHdr), "   MEM%%");
-
-        snprintf(memBytesHdr, sizeof(memBytesHdr), "%*s", bytes_col_w, "MEMORY");
-
-        const char *sec_clr = (g_current_section == SEC_PROC) ? "\033[1;36m" : "\033[1;37m";
-        buf_right_line("  %s%-*s %s %*s %*s %s\033[0m",
-                       sec_clr,
-                       pid_col_w, pidHdr,
-                       nameHdr,
-                       cpu_col_w, cpuHdr,
-                       mem_col_w, memHdr,
-                       memBytesHdr);
-
-        char sepRightStr[1024] = {0};
-        int rsoff = 0;
-        for (int i = 2; i < right_w - 2 && rsoff < (int)sizeof(sepRightStr) - 4; i++) {
-            rsoff += snprintf(sepRightStr + rsoff, sizeof(sepRightStr) - (size_t)rsoff, "─");
-        }
-        buf_right_line("  %s%s\033[0m",
-                       g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m", sepRightStr);
-
-        int proc_avail = proc_sec_h - 4; // header + col_hdr + sep + trailing blank
-        if (proc_avail < 4) proc_avail = 4;
-        g_last_proc_avail = proc_avail;
-
-        if (g_proc_follow_sel && g_filtered_count > 0) {
-            if (g_proc_selected < g_proc_scroll) {
-                g_proc_scroll = g_proc_selected;
-            }
-            if (g_proc_selected >= g_proc_scroll + proc_avail) {
-                g_proc_scroll = g_proc_selected - proc_avail + 1;
-            }
-        }
-        if (g_proc_scroll < 0) g_proc_scroll = 0;
-        if (g_proc_scroll > g_filtered_count - proc_avail) {
-            g_proc_scroll = (g_filtered_count > proc_avail) ? (g_filtered_count - proc_avail) : 0;
-        }
-
-        int proc_thumb_top = -1, proc_thumb_bot = -1;
-        if (g_filtered_count > 0) {
-            if (g_filtered_count <= proc_avail) {
-                proc_thumb_top = 0;
-                proc_thumb_bot = proc_avail - 1;
-            } else {
-                int thumb_h = (proc_avail * proc_avail) / g_filtered_count;
-                if (thumb_h < 1) thumb_h = 1;
-                if (thumb_h > proc_avail) thumb_h = proc_avail;
-                int max_s = g_filtered_count - proc_avail;
-                proc_thumb_top = (max_s > 0) ? (g_proc_scroll * (proc_avail - thumb_h) + max_s / 2) / max_s : 0;
-                if (proc_thumb_top < 0) proc_thumb_top = 0;
-                if (proc_thumb_top > proc_avail - thumb_h) proc_thumb_top = proc_avail - thumb_h;
-                proc_thumb_bot = proc_thumb_top + thumb_h - 1;
-            }
-        }
-
-        bool search_match_active = (g_search_query[0] != '\0');
-        for (int i = 0; i < proc_avail; i++) {
-            int idx = g_proc_scroll + i;
-            char line[LINE_BUFFER_LEN];
-            if (idx < g_filtered_count) {
-                ProcessEntry pe = g_filtered_procs[idx];
-                bool is_selected = (g_current_section == SEC_PROC && idx == g_proc_selected);
-                const char *row_prefix = "";
-                const char *row_suffix = "";
-                if (search_match_active) {
-                    row_prefix = is_selected ? "\033[48;5;238m\033[1;31m" : "\033[1;31m";
-                    row_suffix = "\033[0m";
-                } else if (is_selected) {
-                    row_prefix = "\033[48;5;238m\033[1m";
-                    row_suffix = "\033[0m";
-                }
-
-                snprintf(line, sizeof(line), "  %s%-*d %-*.*s %6.1f%% %6.1f%% %*s%s",
-                         row_prefix,
-                         pid_col_w, pe.pid,
-                         name_col_w, name_col_w, pe.name,
-                         pe.cpu_pct, pe.mem_pct,
-                         bytes_col_w, [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String],
-                         row_suffix);
-            } else {
-                snprintf(line, sizeof(line), "  \033[38;5;240m--\033[0m");
-            }
-            pad_line_to_width(line, sizeof(line), right_w - 2);
-            bool has_thumb = (proc_thumb_top >= 0 && i >= proc_thumb_top && i <= proc_thumb_bot);
-            buf_right_line("%s%s", line, has_thumb ? " \033[38;5;248m▐\033[0m" : "  ");
-        }
+        render_proc_section_lines(right_w, proc_sec_h - 1, true); // -1 for trailing blank separator
         g_sec_end[SEC_PROC] = g_right_line_count - 1;
         buf_right_line("");
 
-        // Section 6 (Right Pane Middle, ~38%): 📡 NET :: Network Processes & Sockets
+        // Section 7 (Right Pane Bottom, 50%): 📡 NET :: Network Processes & Sockets
         g_sec_start[SEC_NET_PROC] = g_right_line_count;
         draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_PROC, right_w);
         buf_right_line("%s", hdr);
 
-        int drawer_used = 0;
-        if (netmon_is_drawer_open()) {
-            char drawer_lines[16][1024];
-            int dlines = netmon_render_socket_drawer(drawer_lines, 16, right_w);
-            for (int i = 0; i < dlines; i++) {
-                buf_right_line("%s", drawer_lines[i]);
-            }
-            drawer_used = dlines;
-        }
-
-        int net_proc_rows = net_sec_h - 2 - drawer_used; // header + trailing blank + optional drawer
+        int net_proc_rows = right_total - g_right_line_count;
         if (net_proc_rows < 5) net_proc_rows = 5;
 
         int total_net_procs = netmon_get_proc_count();
         int sel_idx = netmon_get_selected_index();
-        int visible_net_rows = net_proc_rows - 3;
+        int visible_net_rows = net_proc_rows - 2;
         if (visible_net_rows < 1) visible_net_rows = 1;
         g_last_net_visible = visible_net_rows;
         if (g_net_follow_sel) {
@@ -2391,119 +3396,29 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
             g_net_proc_scroll = (total_net_procs > visible_net_rows) ? (total_net_procs - visible_net_rows) : 0;
         }
 
-        char proc_lines[64][1024];
-        int plines = netmon_render_proc_lines(proc_lines, net_proc_rows, right_w, g_net_proc_scroll, g_current_section == SEC_NET_PROC);
+        char proc_lines[128][1024];
+        int req_net = net_proc_rows > 128 ? 128 : net_proc_rows;
+        int plines = netmon_render_proc_lines(proc_lines, req_net, right_w, g_net_proc_scroll, g_current_section == SEC_NET_PROC);
         for (int i = 0; i < plines; i++) {
             buf_right_line("%s", proc_lines[i]);
         }
         g_sec_end[SEC_NET_PROC] = g_right_line_count - 1;
-        buf_right_line("");
-
-        // Section 7 (Right Pane Bottom, ~17%): 🌀 BLUETOOTH :: Nearby Devices
-        g_sec_start[SEC_BT_DEVICES] = g_right_line_count;
-        draw_section_header_to_buf(hdr, sizeof(hdr), SEC_BT_DEVICES, right_w);
-        buf_right_line("%s", hdr);
-
-        int bt_avail_rows = right_total - g_right_line_count;
-        if (bt_avail_rows < 4) bt_avail_rows = 4;
-
-        int bt_total = bluetooth_get_count();
-        int bt_sel = bluetooth_get_selected_index();
-        int visible_bt_rows = bt_avail_rows - 2;
-        if (visible_bt_rows < 1) visible_bt_rows = 1;
-        g_last_bt_visible = visible_bt_rows;
-        if (g_bt_follow_sel) {
-            if (bt_sel < g_bt_scroll) g_bt_scroll = bt_sel;
-            if (bt_sel >= g_bt_scroll + visible_bt_rows) g_bt_scroll = bt_sel - visible_bt_rows + 1;
-        }
-        if (g_bt_scroll < 0) g_bt_scroll = 0;
-        if (g_bt_scroll > bt_total - visible_bt_rows) {
-            g_bt_scroll = (bt_total > visible_bt_rows) ? (bt_total - visible_bt_rows) : 0;
-        }
-
-        char bt_lines[64][1024];
-        int blines = bluetooth_render_lines(bt_lines, bt_avail_rows, right_w, g_bt_scroll, g_current_section == SEC_BT_DEVICES);
-        for (int i = 0; i < blines; i++) {
-            buf_right_line("%s", bt_lines[i]);
-        }
-        // No bottom separator line for bluetooth: extends to height of window!
-        g_sec_end[SEC_BT_DEVICES] = g_right_line_count - 1;
     } else {
-        // Fallback for very narrow terminals: append PROC, NET_PROC, and BT after NET_CHART
+        // Fallback for very narrow terminals: append PROC and NET_PROC after BLUETOOTH
         buf_left_line("");
         g_sec_start[SEC_PROC] = g_left_line_count;
-        draw_section_header_to_buf(hdr, sizeof(hdr), SEC_PROC, cols);
-        buf_left_line("%s", hdr);
-
-        const char *ind = g_proc_sort_asc ? "▲" : "▼";
-        char pidHdr[32], nameHdr[512], cpuHdr[32], memHdr[32], memBytesHdr[32];
-        int pid_col_w = 6, cpu_col_w = 7, mem_col_w = 7, bytes_col_w = 11;
-        int fixed_proc = 2 + pid_col_w + 1 + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w + 2;
-        int name_col_w = cols - fixed_proc;
-        if (name_col_w < 14) name_col_w = 14;
-        if (g_proc_sort_col == 2) snprintf(pidHdr, sizeof(pidHdr), "PID %s ", ind);
-        else                      snprintf(pidHdr, sizeof(pidHdr), "PID   ");
-        if (g_proc_sort_col == 3) {
-            char raw[64]; snprintf(raw, sizeof(raw), "NAME %s", ind);
-            snprintf(nameHdr, sizeof(nameHdr), "%-*s", name_col_w, raw);
-        } else {
-            snprintf(nameHdr, sizeof(nameHdr), "%-*s", name_col_w, "NAME");
-        }
-        if (g_proc_sort_col == 0) snprintf(cpuHdr, sizeof(cpuHdr), " CPU%% %s", ind);
-        else                      snprintf(cpuHdr, sizeof(cpuHdr), "   CPU%%");
-        if (g_proc_sort_col == 1) snprintf(memHdr, sizeof(memHdr), " MEM%% %s", ind);
-        else                      snprintf(memHdr, sizeof(memHdr), "   MEM%%");
-        snprintf(memBytesHdr, sizeof(memBytesHdr), "%*s", bytes_col_w, "MEMORY");
-        buf_left_line("  %s%-*s %s %*s %*s %s\033[0m",
-                      (g_current_section == SEC_PROC) ? "\033[1;36m" : "\033[1;37m",
-                      pid_col_w, pidHdr, nameHdr, cpu_col_w, cpuHdr, mem_col_w, memHdr, memBytesHdr);
-        buf_left_line("  %s%s\033[0m", g_current_section == SEC_PROC ? "\033[1;36m" : "\033[0;37m", sepLeftStr);
-        int proc_avail = 10;
-        g_last_proc_avail = proc_avail;
-        bool search_match_active = (g_search_query[0] != '\0');
-        for (int i = 0; i < proc_avail; i++) {
-            int idx = g_proc_scroll + i;
-            char line[LINE_BUFFER_LEN];
-            if (idx < g_filtered_count) {
-                ProcessEntry pe = g_filtered_procs[idx];
-                bool is_selected = (g_current_section == SEC_PROC && idx == g_proc_selected);
-                const char *rp = search_match_active ? (is_selected ? "\033[48;5;238m\033[1;31m" : "\033[1;31m") : (is_selected ? "\033[48;5;238m\033[1m" : "");
-                const char *rs = (search_match_active || is_selected) ? "\033[0m" : "";
-                snprintf(line, sizeof(line), "  %s%-*d %-*.*s %6.1f%% %6.1f%% %*s%s",
-                         rp, pid_col_w, pe.pid, name_col_w, name_col_w, pe.name,
-                         pe.cpu_pct, pe.mem_pct, bytes_col_w, [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String], rs);
-            } else {
-                snprintf(line, sizeof(line), "  \033[38;5;240m--\033[0m");
-            }
-            pad_line_to_width(line, sizeof(line), cols - 2);
-            buf_left_line("%s  ", line);
-        }
+        render_proc_section_lines(cols, 13, false);
         g_sec_end[SEC_PROC] = g_left_line_count - 1;
         buf_left_line("");
 
         g_sec_start[SEC_NET_PROC] = g_left_line_count;
         draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_PROC, cols);
         buf_left_line("%s", hdr);
-        if (netmon_is_drawer_open()) {
-            char drawer_lines[16][1024];
-            int dlines = netmon_render_socket_drawer(drawer_lines, 16, cols);
-            for (int i = 0; i < dlines; i++) buf_left_line("%s", drawer_lines[i]);
-        }
-        g_last_net_visible = 9;
+        g_last_net_visible = 10;
         char proc_lines[64][1024];
         int plines = netmon_render_proc_lines(proc_lines, 12, cols, g_net_proc_scroll, g_current_section == SEC_NET_PROC);
         for (int i = 0; i < plines; i++) buf_left_line("%s", proc_lines[i]);
         g_sec_end[SEC_NET_PROC] = g_left_line_count - 1;
-        buf_left_line("");
-
-        g_sec_start[SEC_BT_DEVICES] = g_left_line_count;
-        draw_section_header_to_buf(hdr, sizeof(hdr), SEC_BT_DEVICES, cols);
-        buf_left_line("%s", hdr);
-        g_last_bt_visible = 8;
-        char bt_lines[64][1024];
-        int blines = bluetooth_render_lines(bt_lines, 10, cols, g_bt_scroll, g_current_section == SEC_BT_DEVICES);
-        for (int i = 0; i < blines; i++) buf_left_line("%s", bt_lines[i]);
-        g_sec_end[SEC_BT_DEVICES] = g_left_line_count - 1;
     }
 
     // -----------------------------------------------------------------------
@@ -2543,6 +3458,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
     // -----------------------------------------------------------------------
     // Viewport Output & Screen Buffer Writing (Zero Runaway Scrolling)
     // -----------------------------------------------------------------------
+render_viewport:
     if (!g_once) {
         int visible_height = rows - 1; // Row 'rows' is reserved for locked bottom status bar
         if (visible_height < 1) visible_height = 1;
@@ -2571,7 +3487,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         // Move cursor to home (row 1, col 1)
         fputs("\033[H", stdout);
 
-        bool has_modal = (g_show_hint || g_kill_confirm_active || g_proc_detail_active);
+        bool has_modal = (g_show_hint || g_kill_confirm_active || g_proc_detail_active || g_net_detail_active || g_bt_detail_active);
         char modal_lines[64][LINE_BUFFER_LEN];
         int modal_count = 0;
         int box_w = 0, pad_x = 0, pad_y = 0;
@@ -2589,6 +3505,26 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
             if (max_bh < 10) max_bh = 10;
             pad_x = (cols - box_w) / 2;
             modal_count = build_proc_detail_modal(modal_lines, box_w, max_bh);
+            pad_y = (visible_height - modal_count) / 2;
+        } else if (g_net_detail_active) {
+            box_w = (cols >= 126) ? 118 : (cols > 12 ? cols - 6 : cols);
+            if (box_w < 72 && cols >= 74) box_w = 72;
+            int max_bh = visible_height - 4;
+            if (max_bh > 46) max_bh = 46;
+            if (max_bh < 16) max_bh = visible_height - 2;
+            if (max_bh < 10) max_bh = 10;
+            pad_x = (cols - box_w) / 2;
+            modal_count = build_net_detail_modal(modal_lines, box_w, max_bh);
+            pad_y = (visible_height - modal_count) / 2;
+        } else if (g_bt_detail_active) {
+            box_w = (cols >= 114) ? 106 : (cols > 12 ? cols - 6 : cols);
+            if (box_w < 68 && cols >= 70) box_w = 68;
+            int max_bh = visible_height - 4;
+            if (max_bh > 42) max_bh = 42;
+            if (max_bh < 16) max_bh = visible_height - 2;
+            if (max_bh < 10) max_bh = 10;
+            pad_x = (cols - box_w) / 2;
+            modal_count = build_bt_detail_modal(modal_lines, box_w, max_bh);
             pad_y = (visible_height - modal_count) / 2;
         } else if (g_show_hint) {
             box_w = (cols >= 82) ? 78 : (cols > 10 ? cols - 4 : cols);
@@ -2628,20 +3564,46 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
 
         // Pinned Bottom Status Bar on row 'rows' (NO trailing newline!)
         printf("\033[%d;1H", rows);
-        printf("\x1b[48;5;235m\x1b[1m");
+        char status_left[512];
         if (g_kill_confirm_active) {
-            printf("\x1b[1;31m  ⚠️  Kill Confirm: \x1b[38;5;255mPress \x1b[1;31m[y/Enter]\x1b[38;5;255m to send SIGKILL (-9) or \x1b[1;32m[n/Esc]\x1b[38;5;255m to cancel");
+            snprintf(status_left, sizeof(status_left),
+                     "\x1b[1;31m  ⚠️  Kill Confirm: \x1b[38;5;255mPress \x1b[1;31m[y/Enter]\x1b[38;5;255m to send SIGKILL (-9) or \x1b[1;32m[n/Esc]\x1b[38;5;255m to cancel");
         } else if (g_proc_detail_active) {
-            printf("\x1b[1;36m  🔬 Process Inspector: \x1b[38;5;255mPID \x1b[1;33m%d\x1b[38;5;255m (%s) | \x1b[1;33m[↑/↓ / Wheel]\x1b[38;5;255m Scroll | \x1b[1;31m[k]\x1b[38;5;255m Kill (-9) | \x1b[1;32m[Esc]\x1b[38;5;255m Close",
-                   (int)g_proc_detail.pid, g_proc_detail.name);
+            snprintf(status_left, sizeof(status_left),
+                     "\x1b[1;36m  🔬 Process Inspector: \x1b[38;5;255mPID \x1b[1;33m%d\x1b[38;5;255m (%s) | \x1b[1;33m[↑/↓ / Wheel]\x1b[38;5;255m Scroll | \x1b[1;31m[k]\x1b[38;5;255m Kill (-9) | \x1b[1;32m[Esc]\x1b[38;5;255m Close",
+                     (int)g_proc_detail.pid, g_proc_detail.name);
+        } else if (g_net_detail_active) {
+            snprintf(status_left, sizeof(status_left),
+                     "\x1b[1;36m  📡 Network Inspector: \x1b[38;5;255mPID \x1b[1;33m%d\x1b[38;5;255m (%s) | \x1b[1;33m[↑/↓ / Wheel]\x1b[38;5;255m Scroll | \x1b[1;36m[t]\x1b[38;5;255m Traceroute | \x1b[1;31m[k]\x1b[38;5;255m Kill | \x1b[1;32m[Esc]\x1b[38;5;255m Close",
+                     (int)g_net_detail_pid, g_net_detail_name);
+        } else if (g_bt_detail_active) {
+            snprintf(status_left, sizeof(status_left),
+                     "\x1b[1;36m  🌀 Bluetooth Inspector: \x1b[1;33m%s\x1b[38;5;255m | \x1b[1;33m[↑/↓ / Wheel]\x1b[38;5;255m Scroll | \x1b[1;36m[r]\x1b[38;5;255m Re-query Vendor | \x1b[1;32m[Esc]\x1b[38;5;255m Close",
+                     g_bt_detail_addr);
         } else if (g_show_hint) {
-            printf("\x1b[1;36m  💡 Help Active: \x1b[38;5;255mPress \x1b[1;33m'?'\x1b[38;5;255m, \x1b[1;33m[Esc]\x1b[38;5;255m, or click anywhere to close help overlay");
+            snprintf(status_left, sizeof(status_left),
+                     "\x1b[1;36m  💡 Help Active: \x1b[38;5;255mPress \x1b[1;33m'?'\x1b[38;5;255m, \x1b[1;33m[Esc]\x1b[38;5;255m, or click anywhere to close help overlay");
         } else if (g_proc_search_mode) {
-            printf("\x1b[1;31m  🔍 PROC Search: \x1b[38;5;255mType filter text | \x1b[1;33m[Enter]\x1b[38;5;255m Apply | \x1b[1;33m[Backspace]\x1b[38;5;255m Delete | \x1b[1;33m[Esc]\x1b[38;5;255m Clear & Exit");
+            snprintf(status_left, sizeof(status_left),
+                     "\x1b[1;31m  🔍 PROC Search: \x1b[38;5;255mType filter text | \x1b[1;33m[Enter]\x1b[38;5;255m Apply | \x1b[1;33m[Backspace]\x1b[38;5;255m Delete | \x1b[1;33m[Esc]\x1b[38;5;255m Clear & Exit");
         } else {
-            printf("\x1b[1;37m  \x1b[2mTip: \x1b[38;5;255m[Tab] Section | [←/→] IF/Panes | [↑/↓] Select | [/] Search | [k] Kill | [s/r] Sort | [i] Info | [?] Help | [q] Quit\x1b[0m");
+            snprintf(status_left, sizeof(status_left),
+                     "\x1b[1;37m  \x1b[2mTip: \x1b[22m\x1b[38;5;255m[Tab] Section | [←/→] IF/Panes | [↑/↓] Select | [Enter] Inspect | [z] Zoom | [/] Search | [k] Kill | [i] Info | [?] Help | [q] Quit");
         }
-        fputs("\x1b[K\x1b[0m", stdout);
+
+        if (g_zoomed) {
+            const char *zname = (g_zoom_section == SEC_PROC) ? "PROC"
+                              : (g_zoom_section == SEC_NET_PROC ? "NET" : "BLUETOOTH");
+            char zbadge[128];
+            snprintf(zbadge, sizeof(zbadge), "\x1b[1;31m🔍 ZOOMED :: %s ", zname);
+            int lw = term_display_width(status_left);
+            int rw = term_display_width(zbadge);
+            int gap = cols - lw - rw;
+            if (gap < 1) gap = 1;
+            printf("\x1b[48;5;235m\x1b[1m%s%*s%s\x1b[K\x1b[0m", status_left, gap, "", zbadge);
+        } else {
+            printf("\x1b[48;5;235m\x1b[1m%s\x1b[K\x1b[0m", status_left);
+        }
         fflush(stdout);
     } else {
         // In --once mode, print all lines to stdout normally
@@ -3262,6 +4224,7 @@ int main(int argc, char **argv) {
                                 if (kill(g_kill_target_pid, SIGKILL) == 0 || errno == ESRCH) {
                                     g_kill_confirm_active = false;
                                     g_proc_detail_active = false;
+                                    g_net_detail_active = false;
                                     g_kill_error[0] = '\0';
                                     usleep(50000);
                                     collect_processes(currMem.total);
@@ -3333,6 +4296,117 @@ int main(int argc, char **argv) {
                                     }
                                 } else {
                                     g_proc_detail_active = false;
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Handle Network Process Inspector Modal
+                        if (g_net_detail_active) {
+                            int max_s = (g_net_detail_body_total > g_net_detail_body_visible) ? (g_net_detail_body_total - g_net_detail_body_visible) : 0;
+                            if (ch == 'q' || ch == 'Q' || ch == 3) {
+                                g_running = 0;
+                            } else if (ch == 'k' || ch == 'K') {
+                                g_kill_target_pid = g_net_detail_pid;
+                                snprintf(g_kill_target_name, sizeof(g_kill_target_name), "%s", g_net_detail_name);
+                                g_kill_error[0] = '\0';
+                                g_kill_confirm_active = true;
+                            } else if (ch == 't' || ch == 'T') {
+                                NetSocketDetail socks[NETMON_MAX_SOCKETS];
+                                int scnt = netmon_get_sockets_for_pid(g_net_detail_pid, socks, NETMON_MAX_SOCKETS);
+                                for (int i = 0; i < scnt; i++) {
+                                    char ip[64];
+                                    if (extract_ip_from_endpoint(socks[i].remote, ip, sizeof(ip)) && is_public_ip(ip)) {
+                                        start_net_traceroute(ip);
+                                        break;
+                                    }
+                                }
+                            } else if (ch == 27) {
+                                struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
+                                if (poll(&pfd2, 1, 25) > 0) {
+                                    char seq[32];
+                                    int n = (int)read(STDIN_FILENO, seq, sizeof(seq) - 1);
+                                    if (n > 0) {
+                                        seq[n] = '\0';
+                                        if (seq[0] == '[' && seq[1] == 'A') {
+                                            if (g_net_detail_scroll > 0) g_net_detail_scroll--;
+                                        } else if (seq[0] == '[' && seq[1] == 'B') {
+                                            if (g_net_detail_scroll < max_s) g_net_detail_scroll++;
+                                        } else if (seq[0] == '[' && seq[1] == '5' && seq[2] == '~') {
+                                            int step = g_net_detail_body_visible / 2;
+                                            if (step < 1) step = 1;
+                                            g_net_detail_scroll -= step;
+                                            if (g_net_detail_scroll < 0) g_net_detail_scroll = 0;
+                                        } else if (seq[0] == '[' && seq[1] == '6' && seq[2] == '~') {
+                                            int step = g_net_detail_body_visible / 2;
+                                            if (step < 1) step = 1;
+                                            g_net_detail_scroll += step;
+                                            if (g_net_detail_scroll > max_s) g_net_detail_scroll = max_s;
+                                        } else if (seq[0] == '[' && seq[1] == '<') {
+                                            int btn = 0, px = 0, py = 0;
+                                            char mode = 0;
+                                            if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M') {
+                                                if (btn == 64) {
+                                                    g_net_detail_scroll -= 3;
+                                                    if (g_net_detail_scroll < 0) g_net_detail_scroll = 0;
+                                                } else if (btn == 65) {
+                                                    g_net_detail_scroll += 3;
+                                                    if (g_net_detail_scroll > max_s) g_net_detail_scroll = max_s;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    g_net_detail_active = false;
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Handle Bluetooth Device Inspector Modal
+                        if (g_bt_detail_active) {
+                            int max_s = (g_bt_detail_body_total > g_bt_detail_body_visible) ? (g_bt_detail_body_total - g_bt_detail_body_visible) : 0;
+                            if (ch == 'q' || ch == 'Q' || ch == 3) {
+                                g_running = 0;
+                            } else if (ch == 'r' || ch == 'R') {
+                                start_mac_vendor_lookup(g_bt_detail_addr, true);
+                            } else if (ch == 27) {
+                                struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
+                                if (poll(&pfd2, 1, 25) > 0) {
+                                    char seq[32];
+                                    int n = (int)read(STDIN_FILENO, seq, sizeof(seq) - 1);
+                                    if (n > 0) {
+                                        seq[n] = '\0';
+                                        if (seq[0] == '[' && seq[1] == 'A') {
+                                            if (g_bt_detail_scroll > 0) g_bt_detail_scroll--;
+                                        } else if (seq[0] == '[' && seq[1] == 'B') {
+                                            if (g_bt_detail_scroll < max_s) g_bt_detail_scroll++;
+                                        } else if (seq[0] == '[' && seq[1] == '5' && seq[2] == '~') {
+                                            int step = g_bt_detail_body_visible / 2;
+                                            if (step < 1) step = 1;
+                                            g_bt_detail_scroll -= step;
+                                            if (g_bt_detail_scroll < 0) g_bt_detail_scroll = 0;
+                                        } else if (seq[0] == '[' && seq[1] == '6' && seq[2] == '~') {
+                                            int step = g_bt_detail_body_visible / 2;
+                                            if (step < 1) step = 1;
+                                            g_bt_detail_scroll += step;
+                                            if (g_bt_detail_scroll > max_s) g_bt_detail_scroll = max_s;
+                                        } else if (seq[0] == '[' && seq[1] == '<') {
+                                            int btn = 0, px = 0, py = 0;
+                                            char mode = 0;
+                                            if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M') {
+                                                if (btn == 64) {
+                                                    g_bt_detail_scroll -= 3;
+                                                    if (g_bt_detail_scroll < 0) g_bt_detail_scroll = 0;
+                                                } else if (btn == 65) {
+                                                    g_bt_detail_scroll += 3;
+                                                    if (g_bt_detail_scroll > max_s) g_bt_detail_scroll = max_s;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    g_bt_detail_active = false;
                                 }
                             }
                             continue;
@@ -3504,6 +4578,17 @@ int main(int argc, char **argv) {
                             if (g_current_section == SEC_BT_DEVICES) {
                                 bluetooth_set_sort(BT_SORT_ADDR);
                             }
+                        } else if (ch == 'z' || ch == 'Z') { // Toggle fullscreen tmux-style zoom for PROC / NET_PROC / BLUETOOTH
+                            if (g_zoomed) {
+                                g_zoomed = false;
+                                g_need_render = 1;
+                            } else if (g_current_section == SEC_PROC ||
+                                       g_current_section == SEC_NET_PROC ||
+                                       g_current_section == SEC_BT_DEVICES) {
+                                g_zoomed = true;
+                                g_zoom_section = g_current_section;
+                                g_need_render = 1;
+                            }
                         } else if (ch == 'g' || ch == 'G') { // Toggle network chart
                             netmon_toggle_chart();
                         } else if (ch == '\n' || ch == '\r' || ch == ' ') {
@@ -3512,8 +4597,16 @@ int main(int argc, char **argv) {
                                 open_proc_detail(&g_filtered_procs[g_proc_selected], currMem.total);
                                 last_detail_poll = now;
                                 last_detail_ps_poll = now;
-                            } else if (g_current_section == SEC_NET_PROC) {
-                                netmon_toggle_drawer();
+                            } else if (g_current_section == SEC_NET_PROC && (ch == '\n' || ch == '\r')) {
+                                NetProcessRecord sel_np;
+                                if (netmon_get_selected_proc(&sel_np)) {
+                                    open_net_detail(&sel_np);
+                                }
+                            } else if (g_current_section == SEC_BT_DEVICES && (ch == '\n' || ch == '\r')) {
+                                BtDeviceRecord sel_bt;
+                                if (bluetooth_get_selected_device(&sel_bt)) {
+                                    open_bt_detail(&sel_bt);
+                                }
                             }
                         } else if (ch == '?' || ch == 'h' || ch == 'H') {
                             g_show_hint = !g_show_hint;
@@ -3568,21 +4661,21 @@ int main(int argc, char **argv) {
                                             if (btn == 64 || btn == 65) {
                                                 // Mouse wheel scroll up (-3) / down (+3)
                                                 int delta = (btn == 64) ? -3 : 3;
-                                                if (cols >= 120 && px > cur_left_w + 1) {
-                                                    if (py >= g_sec_start[SEC_PROC] - g_view_scroll + 1 && py <= g_sec_end[SEC_PROC] - g_view_scroll + 1) {
+                                                if (g_zoomed) {
+                                                    if (g_zoom_section == SEC_PROC) {
                                                         int max_s = (g_filtered_count > g_last_proc_avail) ? (g_filtered_count - g_last_proc_avail) : 0;
                                                         g_proc_follow_sel = false;
                                                         g_proc_scroll += delta;
                                                         if (g_proc_scroll < 0) g_proc_scroll = 0;
                                                         if (g_proc_scroll > max_s) g_proc_scroll = max_s;
-                                                    } else if (py >= g_sec_start[SEC_NET_PROC] - g_view_scroll + 1 && py <= g_sec_end[SEC_NET_PROC] - g_view_scroll + 1) {
+                                                    } else if (g_zoom_section == SEC_NET_PROC) {
                                                         int tot = netmon_get_proc_count();
                                                         int max_s = (tot > g_last_net_visible) ? (tot - g_last_net_visible) : 0;
                                                         g_net_follow_sel = false;
                                                         g_net_proc_scroll += delta;
                                                         if (g_net_proc_scroll < 0) g_net_proc_scroll = 0;
                                                         if (g_net_proc_scroll > max_s) g_net_proc_scroll = max_s;
-                                                    } else if (py >= g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 1) {
+                                                    } else if (g_zoom_section == SEC_BT_DEVICES) {
                                                         int tot = bluetooth_get_count();
                                                         int max_s = (tot > g_last_bt_visible) ? (tot - g_last_bt_visible) : 0;
                                                         g_bt_follow_sel = false;
@@ -3590,32 +4683,76 @@ int main(int argc, char **argv) {
                                                         if (g_bt_scroll < 0) g_bt_scroll = 0;
                                                         if (g_bt_scroll > max_s) g_bt_scroll = max_s;
                                                     }
-                                                } else if (cols < 120) {
+                                                } else if (cols >= 120 && px > cur_left_w + 1) {
                                                     if (py >= g_sec_start[SEC_PROC] - g_view_scroll + 1 && py <= g_sec_end[SEC_PROC] - g_view_scroll + 1) {
                                                         int max_s = (g_filtered_count > g_last_proc_avail) ? (g_filtered_count - g_last_proc_avail) : 0;
                                                         g_proc_follow_sel = false;
                                                         g_proc_scroll += delta;
                                                         if (g_proc_scroll < 0) g_proc_scroll = 0;
                                                         if (g_proc_scroll > max_s) g_proc_scroll = max_s;
-                                                    } else if (py >= g_sec_start[SEC_NET_PROC] - g_view_scroll + 1 && py <= g_sec_end[SEC_NET_PROC] - g_view_scroll + 1) {
+                                                    } else if (py >= g_sec_start[SEC_NET_PROC] - g_view_scroll + 1) {
                                                         int tot = netmon_get_proc_count();
                                                         int max_s = (tot > g_last_net_visible) ? (tot - g_last_net_visible) : 0;
                                                         g_net_follow_sel = false;
                                                         g_net_proc_scroll += delta;
                                                         if (g_net_proc_scroll < 0) g_net_proc_scroll = 0;
                                                         if (g_net_proc_scroll > max_s) g_net_proc_scroll = max_s;
-                                                    } else if (py >= g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 1) {
+                                                    }
+                                                } else if (cols >= 120) {
+                                                    if (py >= g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 1) {
                                                         int tot = bluetooth_get_count();
                                                         int max_s = (tot > g_last_bt_visible) ? (tot - g_last_bt_visible) : 0;
                                                         g_bt_follow_sel = false;
                                                         g_bt_scroll += delta;
                                                         if (g_bt_scroll < 0) g_bt_scroll = 0;
                                                         if (g_bt_scroll > max_s) g_bt_scroll = max_s;
+                                                    }
+                                                } else {
+                                                    if (py >= g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 1 && py <= g_sec_end[SEC_BT_DEVICES] - g_view_scroll + 1) {
+                                                        int tot = bluetooth_get_count();
+                                                        int max_s = (tot > g_last_bt_visible) ? (tot - g_last_bt_visible) : 0;
+                                                        g_bt_follow_sel = false;
+                                                        g_bt_scroll += delta;
+                                                        if (g_bt_scroll < 0) g_bt_scroll = 0;
+                                                        if (g_bt_scroll > max_s) g_bt_scroll = max_s;
+                                                    } else if (py >= g_sec_start[SEC_PROC] - g_view_scroll + 1 && py <= g_sec_end[SEC_PROC] - g_view_scroll + 1) {
+                                                        int max_s = (g_filtered_count > g_last_proc_avail) ? (g_filtered_count - g_last_proc_avail) : 0;
+                                                        g_proc_follow_sel = false;
+                                                        g_proc_scroll += delta;
+                                                        if (g_proc_scroll < 0) g_proc_scroll = 0;
+                                                        if (g_proc_scroll > max_s) g_proc_scroll = max_s;
+                                                    } else if (py >= g_sec_start[SEC_NET_PROC] - g_view_scroll + 1) {
+                                                        int tot = netmon_get_proc_count();
+                                                        int max_s = (tot > g_last_net_visible) ? (tot - g_last_net_visible) : 0;
+                                                        g_net_follow_sel = false;
+                                                        g_net_proc_scroll += delta;
+                                                        if (g_net_proc_scroll < 0) g_net_proc_scroll = 0;
+                                                        if (g_net_proc_scroll > max_s) g_net_proc_scroll = max_s;
                                                     }
                                                 }
                                             } else if (btn == 0) {
-                                                if (cols >= 120 && px > cur_left_w + 1) {
-                                                    // Click on Right pane (PROC, NET_PROC, BLUETOOTH)
+                                                if (g_zoomed) {
+                                                    if (g_zoom_section == SEC_PROC) {
+                                                        int row_idx = py - 4;
+                                                        if (row_idx >= 0 && g_proc_scroll + row_idx < g_filtered_count) {
+                                                            g_proc_follow_sel = true;
+                                                            g_proc_selected = g_proc_scroll + row_idx;
+                                                        }
+                                                    } else if (g_zoom_section == SEC_NET_PROC) {
+                                                        int row_idx = py - 4;
+                                                        if (row_idx >= 0) {
+                                                            g_net_follow_sel = true;
+                                                            netmon_select_index(g_net_proc_scroll + row_idx);
+                                                        }
+                                                    } else if (g_zoom_section == SEC_BT_DEVICES) {
+                                                        int row_idx = py - 4;
+                                                        if (row_idx >= 0) {
+                                                            g_bt_follow_sel = true;
+                                                            bluetooth_select_index(g_bt_scroll + row_idx);
+                                                        }
+                                                    }
+                                                } else if (cols >= 120 && px > cur_left_w + 1) {
+                                                    // Click on Right pane (PROC 50%, NET_PROC 50%)
                                                     if (py >= g_sec_start[SEC_PROC] - g_view_scroll + 1 && py <= g_sec_end[SEC_PROC] - g_view_scroll + 1) {
                                                         g_current_section = SEC_PROC;
                                                         int proc_hdr_row = g_sec_start[SEC_PROC] - g_view_scroll + 2;
@@ -3658,7 +4795,7 @@ int main(int argc, char **argv) {
                                                                 }
                                                             }
                                                         }
-                                                    } else if (py >= g_sec_start[SEC_NET_PROC] - g_view_scroll + 1 && py <= g_sec_end[SEC_NET_PROC] - g_view_scroll + 1) {
+                                                    } else if (py >= g_sec_start[SEC_NET_PROC] - g_view_scroll + 1) {
                                                         g_current_section = SEC_NET_PROC;
                                                         int net_hdr_row = g_sec_start[SEC_NET_PROC] - g_view_scroll + 2;
                                                         if (py == net_hdr_row) {
@@ -3714,50 +4851,9 @@ int main(int argc, char **argv) {
                                                                 }
                                                             }
                                                         }
-                                                    } else if (py >= g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 1) {
-                                                        g_current_section = SEC_BT_DEVICES;
-                                                        int bt_hdr_row = g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 2;
-                                                        if (py == bt_hdr_row) {
-                                                            int right_w = cols - (cur_left_w + 3);
-                                                            int rx = px - (cur_left_w + 3);
-                                                            int type_w = 10, stat_w = 11, sig_w = 14, addr_w = 17;
-                                                            int name_w = right_w - (2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w + 2);
-                                                            if (name_w < 16) name_w = 16;
-                                                            int b_name_end = 2 + name_w;
-                                                            int b_type_end = b_name_end + 1 + type_w;
-                                                            int b_stat_end = b_type_end + 1 + stat_w;
-                                                            int b_sig_end  = b_stat_end + 1 + sig_w;
-                                                            int b_addr_end = b_sig_end + 1 + addr_w;
-
-                                                            if (rx >= 2 && rx <= b_name_end) {
-                                                                bluetooth_set_sort(BT_SORT_NAME);
-                                                            } else if (rx > b_name_end && rx <= b_type_end) {
-                                                                bluetooth_set_sort(BT_SORT_TYPE);
-                                                            } else if (rx > b_type_end && rx <= b_stat_end) {
-                                                                bluetooth_set_sort(BT_SORT_STATUS);
-                                                            } else if (rx > b_stat_end && rx <= b_sig_end) {
-                                                                bluetooth_set_sort(BT_SORT_RSSI);
-                                                            } else if (rx > b_sig_end && rx <= b_addr_end) {
-                                                                bluetooth_set_sort(BT_SORT_ADDR);
-                                                            }
-                                                        } else {
-                                                            int row_idx = py - (g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 4);
-                                                            if (row_idx >= 0) {
-                                                                if (px >= cols - 1 && g_last_bt_visible > 1) {
-                                                                    int tot = bluetooth_get_count();
-                                                                    int max_s = (tot > g_last_bt_visible) ? (tot - g_last_bt_visible) : 0;
-                                                                    g_bt_follow_sel = false;
-                                                                    g_bt_scroll = (row_idx * max_s) / (g_last_bt_visible - 1);
-                                                                    if (g_bt_scroll > max_s) g_bt_scroll = max_s;
-                                                                } else {
-                                                                    g_bt_follow_sel = true;
-                                                                    bluetooth_select_index(g_bt_scroll + row_idx);
-                                                                }
-                                                            }
-                                                        }
                                                     }
                                                 } else {
-                                                    // Click on Left pane (VOLUMES, MEMORY, CPU_CORES, CPU_GRAPH, NET_CHART)
+                                                    // Click on Left pane (VOLUMES, MEMORY, CPU_CORES, CPU_GRAPH, NET_CHART, BLUETOOTH)
                                                     if (py >= g_sec_start[SEC_VOLUMES] - g_view_scroll + 1 && py <= g_sec_end[SEC_VOLUMES] - g_view_scroll + 1) {
                                                         g_current_section = SEC_VOLUMES;
                                                     } else if (py >= g_sec_start[SEC_MEMORY] - g_view_scroll + 1 && py <= g_sec_end[SEC_MEMORY] - g_view_scroll + 1) {
@@ -3773,6 +4869,45 @@ int main(int argc, char **argv) {
                                                         if (py == net_chart_hdr_row && px > cur_left_w - 20) {
                                                             netmon_next_interface();
                                                         }
+                                                    } else if (py >= g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 1) {
+                                                        g_current_section = SEC_BT_DEVICES;
+                                                        int bt_hdr_row = g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 2;
+                                                        if (py == bt_hdr_row) {
+                                                            int type_w = 10, stat_w = 11, sig_w = 14, addr_w = 17;
+                                                            int name_w = cur_left_w - (2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w + 2);
+                                                            if (name_w < 16) name_w = 16;
+                                                            int b_name_end = 2 + name_w;
+                                                            int b_type_end = b_name_end + 1 + type_w;
+                                                            int b_stat_end = b_type_end + 1 + stat_w;
+                                                            int b_sig_end  = b_stat_end + 1 + sig_w;
+                                                            int b_addr_end = b_sig_end + 1 + addr_w;
+
+                                                            if (px >= 2 && px <= b_name_end) {
+                                                                bluetooth_set_sort(BT_SORT_NAME);
+                                                            } else if (px > b_name_end && px <= b_type_end) {
+                                                                bluetooth_set_sort(BT_SORT_TYPE);
+                                                            } else if (px > b_type_end && px <= b_stat_end) {
+                                                                bluetooth_set_sort(BT_SORT_STATUS);
+                                                            } else if (px > b_stat_end && px <= b_sig_end) {
+                                                                bluetooth_set_sort(BT_SORT_RSSI);
+                                                            } else if (px > b_sig_end && px <= b_addr_end) {
+                                                                bluetooth_set_sort(BT_SORT_ADDR);
+                                                            }
+                                                        } else {
+                                                            int row_idx = py - (g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 4);
+                                                            if (row_idx >= 0) {
+                                                                if (px >= cur_left_w - 1 && g_last_bt_visible > 1) {
+                                                                    int tot = bluetooth_get_count();
+                                                                    int max_s = (tot > g_last_bt_visible) ? (tot - g_last_bt_visible) : 0;
+                                                                    g_bt_follow_sel = false;
+                                                                    g_bt_scroll = (row_idx * max_s) / (g_last_bt_visible - 1);
+                                                                    if (g_bt_scroll > max_s) g_bt_scroll = max_s;
+                                                                } else {
+                                                                    g_bt_follow_sel = true;
+                                                                    bluetooth_select_index(g_bt_scroll + row_idx);
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3782,6 +4917,9 @@ int main(int argc, char **argv) {
                             } else {
                                 if (g_show_hint) {
                                     g_show_hint = false;
+                                } else if (g_zoomed) {
+                                    g_zoomed = false;
+                                    g_need_render = 1;
                                 } else if (g_search_query[0] != '\0') {
                                     g_search_query[0] = '\0';
                                     g_proc_selected = 0;

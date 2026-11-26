@@ -78,6 +78,10 @@ typedef struct {
     double last_update;
     bool has_baseline;
     bool active;
+    double hist_rx[NETMON_PROC_HIST_LEN];
+    double hist_tx[NETMON_PROC_HIST_LEN];
+    int hist_idx;
+    int hist_count;
 } InternalProcessRecord;
 
 static InternalProcessRecord g_procs[NETMON_MAX_PROCS];
@@ -811,10 +815,16 @@ void netmon_poll(void) {
             if (active_cnt != i) {
                 g_procs[active_cnt] = g_procs[i];
             }
-            sum_down += g_procs[active_cnt].rate_rx;
-            sum_up += g_procs[active_cnt].rate_tx;
-            cur_life_rx += g_procs[active_cnt].total_rx;
-            cur_life_tx += g_procs[active_cnt].total_tx;
+            InternalProcessRecord *p = &g_procs[active_cnt];
+            p->hist_rx[p->hist_idx] = p->rate_rx;
+            p->hist_tx[p->hist_idx] = p->rate_tx;
+            p->hist_idx = (p->hist_idx + 1) % NETMON_PROC_HIST_LEN;
+            if (p->hist_count < NETMON_PROC_HIST_LEN) p->hist_count++;
+
+            sum_down += p->rate_rx;
+            sum_up += p->rate_tx;
+            cur_life_rx += p->total_rx;
+            cur_life_tx += p->total_tx;
             active_cnt++;
         }
     }
@@ -1270,7 +1280,7 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
         if (g_procs[i].rate_tx > max_tx) max_tx = g_procs[i].rate_tx;
     }
 
-    int visible = max_lines - 3;
+    int visible = max_lines - 2;
     if (visible < 1) visible = 1;
 
     int thumb_top = -1, thumb_bot = -1;
@@ -1352,16 +1362,226 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
                  has_thumb ? " \033[38;5;248m▐\033[0m" : "  ");
     }
 
-    snprintf(lines[line_idx++], 1024, "\033[0;37m%s\033[0m", sep);
-
-    for (int k = 0; k < line_idx; k++) {
-        if (k < data_start_line || k == line_idx - 1) {
-            pad_to_width(lines[k], 1024, width);
-        }
+    for (int k = 0; k < data_start_line && k < line_idx; k++) {
+        pad_to_width(lines[k], 1024, width);
     }
 
     pthread_mutex_unlock(&g_mutex);
     return line_idx;
+}
+
+bool netmon_get_selected_proc(NetProcessRecord *out) {
+    if (!out) return false;
+    pthread_mutex_lock(&g_mutex);
+    if (g_proc_count == 0 || g_selected_index < 0 || g_selected_index >= (int)g_proc_count) {
+        pthread_mutex_unlock(&g_mutex);
+        return false;
+    }
+    InternalProcessRecord *p = &g_procs[g_selected_index];
+    out->pid = p->pid;
+    snprintf(out->name, sizeof(out->name), "%s", p->name);
+    out->conns = p->conns;
+    out->total_rx = p->total_rx;
+    out->total_tx = p->total_tx;
+    out->session_rx = p->session_rx;
+    out->session_tx = p->session_tx;
+    out->rate_rx = p->rate_rx;
+    out->rate_tx = p->rate_tx;
+    pthread_mutex_unlock(&g_mutex);
+    return true;
+}
+
+bool netmon_get_proc_by_pid(pid_t pid, NetProcessRecord *out) {
+    if (!out) return false;
+    pthread_mutex_lock(&g_mutex);
+    for (size_t i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid) {
+            InternalProcessRecord *p = &g_procs[i];
+            out->pid = p->pid;
+            snprintf(out->name, sizeof(out->name), "%s", p->name);
+            out->conns = p->conns;
+            out->total_rx = p->total_rx;
+            out->total_tx = p->total_tx;
+            out->session_rx = p->session_rx;
+            out->session_tx = p->session_tx;
+            out->rate_rx = p->rate_rx;
+            out->rate_tx = p->rate_tx;
+            pthread_mutex_unlock(&g_mutex);
+            return true;
+        }
+    }
+    pthread_mutex_unlock(&g_mutex);
+    return false;
+}
+
+int netmon_get_sockets_for_pid(pid_t pid, NetSocketDetail *out, int max_out) {
+    if (!out || max_out <= 0 || pid <= 0) return 0;
+    pthread_mutex_lock(&g_mutex);
+    collect_sockets_for_pid(pid);
+    int n = (int)g_socket_count;
+    if (n > max_out) n = max_out;
+    for (int i = 0; i < n; i++) {
+        out[i] = g_sockets[i];
+    }
+    pthread_mutex_unlock(&g_mutex);
+    return n;
+}
+
+int netmon_render_pid_chart_lines(pid_t pid, char lines[7][1024], int width) {
+    pthread_mutex_lock(&g_mutex);
+
+    InternalProcessRecord *rec = NULL;
+    for (size_t i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid) {
+            rec = &g_procs[i];
+            break;
+        }
+    }
+
+    const int BOX_INNER_W = 26;
+    const int BOX_TOTAL_W = BOX_INNER_W + 4; // 30
+    int graph_w = width - (BOX_TOTAL_W + 5);
+    if (graph_w < 10) graph_w = 10;
+
+    double curr_rx = rec ? rec->rate_rx : 0.0;
+    double curr_tx = rec ? rec->rate_tx : 0.0;
+    uint64_t disp_rx = rec ? (g_show_lifetime_totals ? rec->total_rx : rec->session_rx) : 0;
+    uint64_t disp_tx = rec ? (g_show_lifetime_totals ? rec->total_tx : rec->session_tx) : 0;
+
+    char down_rate[32], up_rate[32];
+    char down_bits[32], up_bits[32];
+    char down_tot[32], up_tot[32];
+
+    format_iec_rate(down_rate, sizeof(down_rate), curr_rx);
+    format_bits_rate(down_bits, sizeof(down_bits), curr_rx);
+    format_iec_bytes(down_tot, sizeof(down_tot), (double)disp_rx);
+
+    format_iec_rate(up_rate, sizeof(up_rate), curr_tx);
+    format_bits_rate(up_bits, sizeof(up_bits), curr_tx);
+    format_iec_bytes(up_tot, sizeof(up_tot), (double)disp_tx);
+
+    char info_lines[7][256];
+    make_box_top(info_lines[0], sizeof(info_lines[0]), "△ upload", 8, CLR_RED, BOX_INNER_W);
+
+    char row1[128], raw1[128];
+    snprintf(row1, sizeof(row1), "%s▲%s %-9s %s%-13s%s", CLR_RED, CLR_RESET, up_rate, CLR_MUTED, up_bits, CLR_RESET);
+    snprintf(raw1, sizeof(raw1), "▲ %-9s %-13s", up_rate, up_bits);
+    make_box_row(info_lines[1], sizeof(info_lines[1]), row1, term_display_width(raw1), BOX_INNER_W);
+
+    char row2[128], raw2[128];
+    snprintf(row2, sizeof(row2), "%sTotal:%s %s%-18s%s", CLR_MUTED, CLR_RESET, CLR_BOLD_WHITE, up_tot, CLR_RESET);
+    snprintf(raw2, sizeof(raw2), "Total: %-18s", up_tot);
+    make_box_row(info_lines[2], sizeof(info_lines[2]), row2, term_display_width(raw2), BOX_INNER_W);
+
+    make_box_row(info_lines[3], sizeof(info_lines[3]), "", 0, BOX_INNER_W);
+
+    char row4[128], raw4[128];
+    snprintf(row4, sizeof(row4), "%s▼%s %-9s %s%-13s%s", CLR_GREEN, CLR_RESET, down_rate, CLR_MUTED, down_bits, CLR_RESET);
+    snprintf(raw4, sizeof(raw4), "▼ %-9s %-13s", down_rate, down_bits);
+    make_box_row(info_lines[4], sizeof(info_lines[4]), row4, term_display_width(raw4), BOX_INNER_W);
+
+    char row5[128], raw5[128];
+    snprintf(row5, sizeof(row5), "%sTotal:%s %s%-18s%s", CLR_MUTED, CLR_RESET, CLR_BOLD_WHITE, down_tot, CLR_RESET);
+    snprintf(raw5, sizeof(raw5), "Total: %-18s", down_tot);
+    make_box_row(info_lines[5], sizeof(info_lines[5]), row5, term_display_width(raw5), BOX_INNER_W);
+
+    make_box_bottom(info_lines[6], sizeof(info_lines[6]), "▽ download", 10, CLR_GREEN, BOX_INNER_W);
+
+    int samples = graph_w * 2;
+    double *data_rx = calloc((size_t)samples, sizeof(double));
+    double *data_tx = calloc((size_t)samples, sizeof(double));
+    double peak_rx = 1024.0;
+    double peak_tx = 1024.0;
+
+    if (rec && data_rx && data_tx && rec->hist_count > 0) {
+        int num_valid = rec->hist_count;
+        if (num_valid > samples) num_valid = samples;
+        int empty_lead = samples - num_valid;
+
+        for (int i = empty_lead; i < samples; i++) {
+            int steps_from_latest = (num_valid - 1) - (i - empty_lead);
+            int h_idx = (rec->hist_idx - 1 - steps_from_latest + NETMON_PROC_HIST_LEN * 2) % NETMON_PROC_HIST_LEN;
+            data_rx[i] = rec->hist_rx[h_idx];
+            data_tx[i] = rec->hist_tx[h_idx];
+        }
+
+        smooth_series(data_rx, samples, 2);
+        smooth_series(data_tx, samples, 2);
+
+        for (int i = 0; i < samples; i++) {
+            if (data_rx[i] > peak_rx) peak_rx = data_rx[i];
+            if (data_tx[i] > peak_tx) peak_tx = data_tx[i];
+        }
+    }
+
+    for (int r = 0; r < 7; r++) {
+        char buf[1024];
+        int off = snprintf(buf, sizeof(buf), "  ");
+
+        if (r < 3) {
+            int horizon = r;
+            int cur_high = (int)round(100.0 * (3 - horizon) / 3.0);
+            int cur_low  = (int)round(100.0 * (3 - (horizon + 1)) / 3.0);
+            int clamp_min = (horizon == 2) ? 1 : 0;
+
+            off += snprintf(buf + off, sizeof(buf) - off, "%s", CLR_RED);
+            for (int col = 0; col < graph_w && data_tx; col++) {
+                double vl = (data_tx[col * 2] / peak_tx) * 100.0;
+                double vr = (data_tx[col * 2 + 1] / peak_tx) * 100.0;
+                int res[2];
+                for (int a = 0; a < 2; a++) {
+                    double v = (a == 0) ? vl : vr;
+                    if (v >= cur_high) res[a] = 4;
+                    else if (v <= cur_low) res[a] = clamp_min;
+                    else {
+                        int lvl = (int)round((v - cur_low) * 4.0 / (cur_high - cur_low) + 0.1);
+                        if (lvl < clamp_min) lvl = clamp_min;
+                        if (lvl > 4) lvl = 4;
+                        res[a] = lvl;
+                    }
+                }
+                off += snprintf(buf + off, sizeof(buf) - off, "%s", BRAILLE_UP[res[0] * 5 + res[1]]);
+            }
+            off += snprintf(buf + off, sizeof(buf) - off, "%s", CLR_RESET);
+        } else if (r >= 3 && r < 6) {
+            int horizon = r - 3;
+            int cur_high = (int)round(100.0 * (horizon + 1) / 3.0);
+            int cur_low  = (int)round(100.0 * horizon / 3.0);
+            int clamp_min = (horizon == 0) ? 1 : 0;
+
+            off += snprintf(buf + off, sizeof(buf) - off, "%s", CLR_GREEN);
+            for (int col = 0; col < graph_w && data_rx; col++) {
+                double vl = (data_rx[col * 2] / peak_rx) * 100.0;
+                double vr = (data_rx[col * 2 + 1] / peak_rx) * 100.0;
+                int res[2];
+                for (int a = 0; a < 2; a++) {
+                    double v = (a == 0) ? vl : vr;
+                    if (v >= cur_high) res[a] = 4;
+                    else if (v <= cur_low) res[a] = clamp_min;
+                    else {
+                        int lvl = (int)round((v - cur_low) * 4.0 / (cur_high - cur_low) + 0.1);
+                        if (lvl < clamp_min) lvl = clamp_min;
+                        if (lvl > 4) lvl = 4;
+                        res[a] = lvl;
+                    }
+                }
+                off += snprintf(buf + off, sizeof(buf) - off, "%s", BRAILLE_DOWN[res[0] * 5 + res[1]]);
+            }
+            off += snprintf(buf + off, sizeof(buf) - off, "%s", CLR_RESET);
+        } else {
+            for (int col = 0; col < graph_w; col++) {
+                off += snprintf(buf + off, sizeof(buf) - off, " ");
+            }
+        }
+
+        snprintf(lines[r], 1024, "%s  %s", buf, info_lines[r]);
+        pad_to_width(lines[r], 1024, width);
+    }
+
+    free(data_rx);
+    free(data_tx);
+    pthread_mutex_unlock(&g_mutex);
+    return 7;
 }
 
 int netmon_render_socket_drawer(char lines[][1024], int max_lines, int width) {

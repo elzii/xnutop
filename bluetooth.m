@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import <IOBluetooth/IOBluetooth.h>
+#import <IOKit/IOKitLib.h>
 #import <pthread.h>
 #import <sys/time.h>
 #import <string.h>
@@ -79,6 +80,87 @@ static const char *classify_device_type(IOBluetoothDevice *dev) {
     return "DEVICE";
 }
 
+static void record_bt_rssi(BtDeviceRecord *rec, int r) {
+    if (!rec || r >= 0 || r < -127) return;
+    rec->rssi = r;
+    if (rec->rssi_hist_count == 0) {
+        rec->rssi_min = r;
+        rec->rssi_max = r;
+    } else {
+        if (r < rec->rssi_min) rec->rssi_min = r;
+        if (r > rec->rssi_max) rec->rssi_max = r;
+    }
+    if (rec->rssi_hist_count < BT_RSSI_HIST_LEN) {
+        rec->rssi_hist[rec->rssi_hist_count++] = r;
+    } else {
+        memmove(&rec->rssi_hist[0], &rec->rssi_hist[1], sizeof(int) * (BT_RSSI_HIST_LEN - 1));
+        rec->rssi_hist[BT_RSSI_HIST_LEN - 1] = r;
+    }
+}
+
+static void populate_bt_device_meta(BtDeviceRecord *rec, IOBluetoothDevice *dev) {
+    if (!rec || !dev) return;
+    rec->class_of_device = (unsigned int)[dev classOfDevice];
+    rec->is_paired = [dev isPaired] ? true : false;
+    NSArray *svcs = [dev services];
+    if (svcs && [svcs count] > 0) {
+        char buf[256] = {0};
+        size_t off = 0;
+        for (IOBluetoothSDPServiceRecord *sr in svcs) {
+            NSString *sn = [sr getServiceName];
+            if (sn && [sn length] > 0) {
+                const char *s = [sn UTF8String];
+                if (s && s[0] && strstr(buf, s) == NULL) {
+                    if (off > 0 && off < sizeof(buf) - 3) {
+                        off += (size_t)snprintf(buf + off, sizeof(buf) - off, ", ");
+                    }
+                    if (off < sizeof(buf) - 2) {
+                        off += (size_t)snprintf(buf + off, sizeof(buf) - off, "%s", s);
+                    }
+                }
+            }
+        }
+        if (buf[0]) {
+            snprintf(rec->services, sizeof(rec->services), "%s", buf);
+        }
+    }
+}
+
+static void poll_bt_hid_batteries(void) {
+    io_iterator_t it = 0;
+    CFMutableDictionaryRef match = IOServiceMatching("AppleDeviceManagementHIDEventService");
+    if (!match) return;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) != KERN_SUCCESS) return;
+
+    io_object_t obj;
+    while ((obj = IOIteratorNext(it)) != 0) {
+        CFTypeRef addrRef = IORegistryEntryCreateCFProperty(obj, CFSTR("DeviceAddress"), kCFAllocatorDefault, 0);
+        CFTypeRef batRef  = IORegistryEntryCreateCFProperty(obj, CFSTR("BatteryPercent"), kCFAllocatorDefault, 0);
+        if (addrRef && CFGetTypeID(addrRef) == CFStringGetTypeID() &&
+            batRef  && CFGetTypeID(batRef)  == CFNumberGetTypeID()) {
+            char addrBuf[64] = {0};
+            int bat = -1;
+            if (CFStringGetCString((CFStringRef)addrRef, addrBuf, sizeof(addrBuf), kCFStringEncodingUTF8) &&
+                CFNumberGetValue((CFNumberRef)batRef, kCFNumberIntType, &bat)) {
+                // Normalize separators to '-'
+                for (char *p = addrBuf; *p; p++) {
+                    if (*p == ':') *p = '-';
+                }
+                for (int i = 0; i < g_device_count; i++) {
+                    if (strcasecmp(g_devices[i].address, addrBuf) == 0) {
+                        g_devices[i].battery_percent = bat;
+                        break;
+                    }
+                }
+            }
+        }
+        if (addrRef) CFRelease(addrRef);
+        if (batRef) CFRelease(batRef);
+        IOObjectRelease(obj);
+    }
+    IOObjectRelease(it);
+}
+
 static BtDeviceRecord *find_or_create_device(const char *addr_str) {
     for (int i = 0; i < g_device_count; i++) {
         if (strcasecmp(g_devices[i].address, addr_str) == 0) {
@@ -88,6 +170,7 @@ static BtDeviceRecord *find_or_create_device(const char *addr_str) {
     if (g_device_count >= MAX_BT_DEVICES) return NULL;
     BtDeviceRecord *rec = &g_devices[g_device_count++];
     memset(rec, 0, sizeof(*rec));
+    rec->battery_percent = -1;
     snprintf(rec->address, sizeof(rec->address), "%s", addr_str);
     return rec;
 }
@@ -139,8 +222,9 @@ static int compare_bt_devices(const void *a, const void *b) {
             }
             snprintf(rec->type, sizeof(rec->type), "%s", classify_device_type(device));
             rec->connected = [device isConnected];
+            populate_bt_device_meta(rec, device);
             int r = (int)[device RSSI];
-            if (r != 0) rec->rssi = r;
+            if (r != 0 && r != 127) record_bt_rssi(rec, r);
             rec->in_range = true;
             rec->last_seen = get_now_sec();
         }
@@ -177,8 +261,9 @@ static void internal_poll_paired(void) {
             }
             snprintf(rec->type, sizeof(rec->type), "%s", classify_device_type(dev));
             rec->connected = [dev isConnected];
+            populate_bt_device_meta(rec, dev);
             int r = (int)[dev RSSI];
-            if (r != 0) rec->rssi = r;
+            if (r != 0 && r != 127) record_bt_rssi(rec, r);
             if (rec->connected) {
                 rec->in_range = true;
                 rec->last_seen = now;
@@ -187,6 +272,7 @@ static void internal_poll_paired(void) {
             }
         }
 
+        poll_bt_hid_batteries();
         qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
         pthread_mutex_unlock(&g_bt_mutex);
     }
@@ -281,6 +367,32 @@ int bluetooth_get_selected_index(void) {
 
 bool bluetooth_is_powered_on(void) {
     return g_powered_on;
+}
+
+bool bluetooth_get_selected_device(BtDeviceRecord *out) {
+    if (!out) return false;
+    pthread_mutex_lock(&g_bt_mutex);
+    if (g_device_count == 0 || g_selected_index < 0 || g_selected_index >= g_device_count) {
+        pthread_mutex_unlock(&g_bt_mutex);
+        return false;
+    }
+    *out = g_devices[g_selected_index];
+    pthread_mutex_unlock(&g_bt_mutex);
+    return true;
+}
+
+bool bluetooth_get_device_by_addr(const char *addr, BtDeviceRecord *out) {
+    if (!addr || !out) return false;
+    pthread_mutex_lock(&g_bt_mutex);
+    for (int i = 0; i < g_device_count; i++) {
+        if (strcasecmp(g_devices[i].address, addr) == 0) {
+            *out = g_devices[i];
+            pthread_mutex_unlock(&g_bt_mutex);
+            return true;
+        }
+    }
+    pthread_mutex_unlock(&g_bt_mutex);
+    return false;
 }
 
 void bluetooth_select_prev(void) {
