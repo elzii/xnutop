@@ -2502,10 +2502,82 @@ static void normalize_mac_colons(const char *in, char *out, size_t out_sz) {
     out[i] = '\0';
 }
 
+static NSString *get_mac_cache_dir(void) {
+    NSString *home = NSHomeDirectory();
+    if (!home || [home length] == 0) return nil;
+    return [home stringByAppendingPathComponent:@".cache/xnumemtop"];
+}
+
+static void ensure_mac_cache_dir(void) {
+    NSString *dir = get_mac_cache_dir();
+    if (!dir) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) {
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+}
+
+static void normalize_mac_dashes(const char *in, char *out, size_t out_sz) {
+    size_t i = 0;
+    for (; in && in[i] && i < out_sz - 1; i++) {
+        char c = in[i];
+        if (c == ':') c = '-';
+        out[i] = (char)tolower((unsigned char)c);
+    }
+    out[i] = '\0';
+}
+
+static bool parse_mac_lookup_json(NSData *data, const char *mac_colons, MacLookupEntry *res) {
+    if (!data || !res) return false;
+    memset(res, 0, sizeof(*res));
+    snprintf(res->mac, sizeof(res->mac), "%s", mac_colons);
+    res->done = true;
+    res->loading = false;
+
+    NSError *jerr = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jerr];
+    if (jerr || ![obj isKindOfClass:[NSDictionary class]]) {
+        res->ok = false;
+        snprintf(res->error_msg, sizeof(res->error_msg), "Invalid JSON from api.maclookup.app");
+        return false;
+    }
+    NSDictionary *d = (NSDictionary *)obj;
+    res->ok = [d[@"success"] boolValue];
+    res->found = [d[@"found"] boolValue];
+    res->is_rand = [d[@"isRand"] boolValue];
+    res->is_private = [d[@"isPrivate"] boolValue];
+    if ([d[@"macPrefix"] isKindOfClass:[NSString class]])
+        snprintf(res->mac_prefix, sizeof(res->mac_prefix), "%s", [d[@"macPrefix"] UTF8String]);
+    if ([d[@"company"] isKindOfClass:[NSString class]])
+        snprintf(res->company, sizeof(res->company), "%s", [d[@"company"] UTF8String]);
+    if ([d[@"address"] isKindOfClass:[NSString class]])
+        snprintf(res->address, sizeof(res->address), "%s", [d[@"address"] UTF8String]);
+    if ([d[@"country"] isKindOfClass:[NSString class]])
+        snprintf(res->country, sizeof(res->country), "%s", [d[@"country"] UTF8String]);
+    if ([d[@"blockStart"] isKindOfClass:[NSString class]])
+        snprintf(res->block_start, sizeof(res->block_start), "%s", [d[@"blockStart"] UTF8String]);
+    if ([d[@"blockEnd"] isKindOfClass:[NSString class]])
+        snprintf(res->block_end, sizeof(res->block_end), "%s", [d[@"blockEnd"] UTF8String]);
+    if ([d[@"blockSize"] isKindOfClass:[NSNumber class]])
+        res->block_size = [d[@"blockSize"] longLongValue];
+    if ([d[@"blockType"] isKindOfClass:[NSString class]])
+        snprintf(res->block_type, sizeof(res->block_type), "%s", [d[@"blockType"] UTF8String]);
+    if ([d[@"updated"] isKindOfClass:[NSString class]])
+        snprintf(res->updated, sizeof(res->updated), "%s", [d[@"updated"] UTF8String]);
+    return res->ok;
+}
+
 static void start_mac_vendor_lookup(const char *raw_mac, bool force_refresh) {
     char mac[32];
+    char mac_file[32];
     normalize_mac_colons(raw_mac, mac, sizeof(mac));
+    normalize_mac_dashes(raw_mac, mac_file, sizeof(mac_file));
     if (!mac[0]) return;
+
+    NSString *cacheDir = get_mac_cache_dir();
+    NSString *cachePathDash = cacheDir ? [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.json", mac_file]] : nil;
+    NSString *cachePathColon = cacheDir ? [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.json", mac]] : nil;
 
     pthread_mutex_lock(&g_mac_mutex);
     MacLookupEntry *slot = NULL;
@@ -2526,12 +2598,32 @@ static void start_mac_vendor_lookup(const char *raw_mac, bool force_refresh) {
         }
         slot = &g_mac_cache[g_mac_cache_count++];
     }
+
+    // Check on-disk JSON cache (~/.cache/xnumemtop/<macid>.json) before issuing any HTTP request
+    if (!force_refresh && cacheDir) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *hitPath = nil;
+        if (cachePathDash && [fm fileExistsAtPath:cachePathDash]) hitPath = cachePathDash;
+        else if (cachePathColon && [fm fileExistsAtPath:cachePathColon]) hitPath = cachePathColon;
+        if (hitPath) {
+            NSData *diskData = [NSData dataWithContentsOfFile:hitPath];
+            MacLookupEntry cached;
+            if (diskData && parse_mac_lookup_json(diskData, mac, &cached)) {
+                *slot = cached;
+                pthread_mutex_unlock(&g_mac_mutex);
+                g_need_render = 1;
+                return;
+            }
+        }
+    }
+
     memset(slot, 0, sizeof(*slot));
     snprintf(slot->mac, sizeof(slot->mac), "%s", mac);
     slot->loading = true;
     pthread_mutex_unlock(&g_mac_mutex);
 
     NSString *macStr = [NSString stringWithUTF8String:mac];
+    NSString *savePath = cachePathDash;
     NSString *urlStr = [NSString stringWithFormat:@"https://api.maclookup.app/v2/macs/%@", macStr];
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) return;
@@ -2554,35 +2646,9 @@ static void start_mac_vendor_lookup(const char *raw_mac, bool force_refresh) {
             snprintf(res.error_msg, sizeof(res.error_msg), "%s",
                      err ? [[err localizedDescription] UTF8String] : "Empty response");
         } else {
-            NSError *jerr = nil;
-            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jerr];
-            if (!jerr && [obj isKindOfClass:[NSDictionary class]]) {
-                NSDictionary *d = (NSDictionary *)obj;
-                res.ok = [d[@"success"] boolValue];
-                res.found = [d[@"found"] boolValue];
-                res.is_rand = [d[@"isRand"] boolValue];
-                res.is_private = [d[@"isPrivate"] boolValue];
-                if ([d[@"macPrefix"] isKindOfClass:[NSString class]])
-                    snprintf(res.mac_prefix, sizeof(res.mac_prefix), "%s", [d[@"macPrefix"] UTF8String]);
-                if ([d[@"company"] isKindOfClass:[NSString class]])
-                    snprintf(res.company, sizeof(res.company), "%s", [d[@"company"] UTF8String]);
-                if ([d[@"address"] isKindOfClass:[NSString class]])
-                    snprintf(res.address, sizeof(res.address), "%s", [d[@"address"] UTF8String]);
-                if ([d[@"country"] isKindOfClass:[NSString class]])
-                    snprintf(res.country, sizeof(res.country), "%s", [d[@"country"] UTF8String]);
-                if ([d[@"blockStart"] isKindOfClass:[NSString class]])
-                    snprintf(res.block_start, sizeof(res.block_start), "%s", [d[@"blockStart"] UTF8String]);
-                if ([d[@"blockEnd"] isKindOfClass:[NSString class]])
-                    snprintf(res.block_end, sizeof(res.block_end), "%s", [d[@"blockEnd"] UTF8String]);
-                if ([d[@"blockSize"] isKindOfClass:[NSNumber class]])
-                    res.block_size = [d[@"blockSize"] longLongValue];
-                if ([d[@"blockType"] isKindOfClass:[NSString class]])
-                    snprintf(res.block_type, sizeof(res.block_type), "%s", [d[@"blockType"] UTF8String]);
-                if ([d[@"updated"] isKindOfClass:[NSString class]])
-                    snprintf(res.updated, sizeof(res.updated), "%s", [d[@"updated"] UTF8String]);
-            } else {
-                res.ok = false;
-                snprintf(res.error_msg, sizeof(res.error_msg), "Invalid JSON from api.maclookup.app");
+            if (parse_mac_lookup_json(data, [macStr UTF8String], &res) && savePath) {
+                ensure_mac_cache_dir();
+                [data writeToFile:savePath atomically:YES];
             }
         }
 
@@ -4015,6 +4081,7 @@ int main(int argc, char **argv) {
             setlocale(LC_CTYPE, "en_US.UTF-8");
         }
         if (parse_args(argc, argv) != 0) return 1;
+        ensure_mac_cache_dir();
 
         signal(SIGINT, handle_int);
         signal(SIGTERM, handle_int);
