@@ -634,23 +634,17 @@ static void format_bt_col_hdr(char *out, size_t out_len, const char *title, bool
 }
 
 static void format_display_str(char *out, size_t out_len, const char *src, int target_w) {
-    char buf[256];
+    char buf[512];
     int w = 0;
     size_t in_i = 0, out_i = 0;
-    while (src[in_i] && out_i < sizeof(buf) - 5) {
-        unsigned char c = (unsigned char)src[in_i];
-        int char_len = 1;
-        int char_w = 1;
-        if ((c & 0x80) == 0) { char_len = 1; char_w = (c < 32 ? 0 : 1); }
-        else if ((c & 0xE0) == 0xC0) { char_len = 2; char_w = 1; }
-        else if ((c & 0xF0) == 0xE0) { char_len = 3; char_w = 1; }
-        else if ((c & 0xF8) == 0xF0) { char_len = 4; char_w = 2; }
-
+    while (src[in_i] && out_i < sizeof(buf) - 8) {
+        int char_len = 1, char_w = 1;
+        utf8_char_step(&src[in_i], &char_len, &char_w);
         if (w + char_w > target_w) break;
         for (int k = 0; k < char_len && src[in_i + k]; k++) {
             buf[out_i++] = src[in_i + k];
         }
-        in_i += char_len;
+        in_i += (size_t)char_len;
         w += char_w;
     }
     while (w < target_w && out_i < sizeof(buf) - 1) {
@@ -688,7 +682,7 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
     int name_w   = width - fixed;
     if (name_w < 16) name_w = 16;
 
-    char h_name[512], h_type[64], h_stat[64], h_sig[64], h_addr[64];
+    char h_name[512], h_type[128], h_stat[128], h_sig[128], h_addr[128];
     format_bt_col_hdr(h_name, sizeof(h_name), "DEVICE NAME", g_sort_by == BT_SORT_NAME, ind, name_w, false, is_active);
     format_bt_col_hdr(h_type, sizeof(h_type), "TYPE", g_sort_by == BT_SORT_TYPE, ind, type_w, false, is_active);
     format_bt_col_hdr(h_stat, sizeof(h_stat), "STATUS", g_sort_by == BT_SORT_STATUS, ind, stat_w, false, is_active);
@@ -754,7 +748,7 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                 format_display_str(disp_name, sizeof(disp_name), d->name, name_w);
 
                 // Status formatting (exact 11 display columns)
-                char stat_str[64];
+                char stat_str[128];
                 if (d->connected) {
                     snprintf(stat_str, sizeof(stat_str), "%s%-*s%s", CLR_GREEN, stat_w, "CONNECTED", rst);
                 } else if (d->in_range) {
@@ -764,17 +758,27 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                 }
 
                 // Signal bar formatting (exact 14 display columns)
-                char sig_str[64];
+                char sig_str[256];
                 if (d->rssi < 0) {
-                    if (d->rssi >= -55) {
-                        snprintf(sig_str, sizeof(sig_str), "%s████%s \033[38;5;245m%4ddBm  %s", CLR_GREEN, rst, d->rssi, rst);
-                    } else if (d->rssi >= -70) {
-                        snprintf(sig_str, sizeof(sig_str), "%s███\033[38;5;240m░%s \033[38;5;245m%4ddBm  %s", CLR_GREEN, rst, d->rssi, rst);
-                    } else if (d->rssi >= -82) {
-                        snprintf(sig_str, sizeof(sig_str), "%s██\033[38;5;240m░░%s \033[38;5;245m%4ddBm  %s", CLR_YELLOW, rst, d->rssi, rst);
-                    } else {
-                        snprintf(sig_str, sizeof(sig_str), "%s█\033[38;5;240m░░░%s \033[38;5;245m%4ddBm  %s", CLR_RED, rst, d->rssi, rst);
+                    const char *bar_clr = CLR_RED;
+                    int filled = 1;
+                    if (d->rssi >= -55) { bar_clr = CLR_GREEN; filled = 4; }
+                    else if (d->rssi >= -70) { bar_clr = CLR_GREEN; filled = 3; }
+                    else if (d->rssi >= -82) { bar_clr = CLR_YELLOW; filled = 2; }
+
+                    char bars[64];
+                    int boff = snprintf(bars, sizeof(bars), "%s", bar_clr);
+                    for (int b = 0; b < filled && boff < (int)sizeof(bars) - 4; b++) {
+                        boff += snprintf(bars + boff, sizeof(bars) - (size_t)boff, "█");
                     }
+                    if (filled < 4) {
+                        boff += snprintf(bars + boff, sizeof(bars) - (size_t)boff, "\033[38;5;240m");
+                        for (int b = filled; b < 4 && boff < (int)sizeof(bars) - 4; b++) {
+                            boff += snprintf(bars + boff, sizeof(bars) - (size_t)boff, "░");
+                        }
+                    }
+                    snprintf(sig_str, sizeof(sig_str), "%s%s \033[38;5;245m%4ddBm  %s",
+                             bars, rst, d->rssi, rst);
                 } else {
                     snprintf(sig_str, sizeof(sig_str), "\033[38;5;240m░░░░  ---     %s", rst);
                 }
