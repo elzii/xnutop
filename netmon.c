@@ -132,6 +132,7 @@ static NetInterfaceRecord g_interfaces[MAX_NET_IFS];
 static int g_if_count = 0;
 static int g_current_if_idx = 0;
 static bool g_user_selected_if = false;
+static char g_preferred_ifname[IFNAMSIZ] = {0};
 
 static double get_time_sec(void) {
     struct timeval tv;
@@ -753,15 +754,26 @@ static void poll_interface_stats(void) {
         qsort(g_interfaces, (size_t)g_if_count, sizeof(NetInterfaceRecord), compare_net_interfaces);
     }
 
-    if (g_user_selected_if && current_name[0]) {
+    if (g_user_selected_if && (current_name[0] || g_preferred_ifname[0])) {
+        const char *target = g_preferred_ifname[0] ? g_preferred_ifname : current_name;
         int new_sel = -1;
         for (int i = 0; i < g_if_count; i++) {
-            if (strcmp(g_interfaces[i].name, current_name) == 0) {
+            if (strcmp(g_interfaces[i].name, target) == 0) {
                 new_sel = i;
                 break;
             }
         }
-        if (new_sel != -1) g_current_if_idx = new_sel;
+        if (new_sel != -1) {
+            g_current_if_idx = new_sel;
+            g_preferred_ifname[0] = '\0';
+        } else if (current_name[0]) {
+            for (int i = 0; i < g_if_count; i++) {
+                if (strcmp(g_interfaces[i].name, current_name) == 0) {
+                    g_current_if_idx = i;
+                    break;
+                }
+            }
+        }
     } else {
         int en0_idx = 0;
         for (int i = 0; i < g_if_count; i++) {
@@ -778,6 +790,7 @@ void netmon_next_interface(void) {
     pthread_mutex_lock(&g_mutex);
     if (g_if_count > 0) {
         g_user_selected_if = true;
+        g_preferred_ifname[0] = '\0';
         g_current_if_idx = (g_current_if_idx + 1) % g_if_count;
     }
     pthread_mutex_unlock(&g_mutex);
@@ -787,12 +800,29 @@ void netmon_prev_interface(void) {
     pthread_mutex_lock(&g_mutex);
     if (g_if_count > 0) {
         g_user_selected_if = true;
+        g_preferred_ifname[0] = '\0';
         g_current_if_idx = (g_current_if_idx + g_if_count - 1) % g_if_count;
     }
     pthread_mutex_unlock(&g_mutex);
 }
 
+void netmon_set_interface(const char *ifname) {
+    if (!ifname || !ifname[0]) return;
+    pthread_mutex_lock(&g_mutex);
+    g_user_selected_if = true;
+    snprintf(g_preferred_ifname, sizeof(g_preferred_ifname), "%s", ifname);
+    for (int i = 0; i < g_if_count; i++) {
+        if (strcmp(g_interfaces[i].name, ifname) == 0) {
+            g_current_if_idx = i;
+            g_preferred_ifname[0] = '\0';
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
 const char *netmon_get_current_ifname(void) {
+    if (g_preferred_ifname[0]) return g_preferred_ifname;
     if (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) {
         return g_interfaces[g_current_if_idx].name;
     }
@@ -915,6 +945,15 @@ void netmon_set_sort(NetSortColumn col) {
     pthread_mutex_unlock(&g_mutex);
 }
 
+void netmon_set_sort_state(NetSortColumn col, bool desc) {
+    if (col < 0 || col >= NET_SORT_COUNT) return;
+    pthread_mutex_lock(&g_mutex);
+    g_sort_by = col;
+    g_sort_descending = desc;
+    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    pthread_mutex_unlock(&g_mutex);
+}
+
 void netmon_toggle_sort_dir(void) {
     pthread_mutex_lock(&g_mutex);
     g_sort_descending = !g_sort_descending;
@@ -925,6 +964,13 @@ void netmon_toggle_sort_dir(void) {
 void netmon_toggle_totals(void) {
     pthread_mutex_lock(&g_mutex);
     g_show_lifetime_totals = !g_show_lifetime_totals;
+    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_set_totals(bool lifetime) {
+    pthread_mutex_lock(&g_mutex);
+    g_show_lifetime_totals = lifetime;
     qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
     pthread_mutex_unlock(&g_mutex);
 }
@@ -942,6 +988,12 @@ void netmon_toggle_drawer(void) {
 void netmon_toggle_chart(void) {
     pthread_mutex_lock(&g_mutex);
     g_show_chart = !g_show_chart;
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_set_chart_shown(bool shown) {
+    pthread_mutex_lock(&g_mutex);
+    g_show_chart = shown;
     pthread_mutex_unlock(&g_mutex);
 }
 

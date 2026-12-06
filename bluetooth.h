@@ -54,6 +54,7 @@ void bluetooth_select_index(int idx);
 /* Sorting */
 void bluetooth_cycle_sort(void);
 void bluetooth_set_sort(BtSortColumn col);
+void bluetooth_set_sort_state(BtSortColumn col, bool desc);
 void bluetooth_toggle_sort_dir(void);
 BtSortColumn bluetooth_get_sort_col(void);
 bool bluetooth_get_sort_desc(void);

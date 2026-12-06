@@ -432,6 +432,15 @@ void bluetooth_set_sort(BtSortColumn col) {
     pthread_mutex_unlock(&g_bt_mutex);
 }
 
+void bluetooth_set_sort_state(BtSortColumn col, bool desc) {
+    if (col < 0 || col >= BT_SORT_COUNT) return;
+    pthread_mutex_lock(&g_bt_mutex);
+    g_sort_by = col;
+    g_sort_descending = desc;
+    qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
 void bluetooth_toggle_sort_dir(void) {
     pthread_mutex_lock(&g_bt_mutex);
     g_sort_descending = !g_sort_descending;

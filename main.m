@@ -125,6 +125,33 @@ static bool g_show_statusline = true;
 static bool g_zoomed = false;
 static SectionIndex g_zoom_section = SEC_PROC;
 
+// Escape Menu & Config Persistence (~/.config/xnutop/xnutop.toml)
+static bool g_menu_active = false;
+static int  g_menu_selected = 0; // 0 = Persist Settings, 1 = Quit
+static bool g_persist_settings = false;
+static int  g_menu_last_box_w = 0;
+static int  g_menu_last_pad_x = 0;
+static int  g_menu_last_pad_y = 0;
+static int  g_menu_btn0_rel_y = 0;
+static int  g_menu_btn1_rel_y = 0;
+
+typedef struct {
+    bool has_net_if;
+    char net_ifname[32];
+    bool has_net_chart;
+    bool net_show_chart;
+    bool has_net_totals;
+    bool net_lifetime_totals;
+    bool has_net_sort;
+    int  net_sort_col;
+    bool net_sort_desc;
+    bool has_bt_sort;
+    int  bt_sort_col;
+    bool bt_sort_desc;
+} LoadedSubsysConfig;
+
+static LoadedSubsysConfig g_loaded_subsys_cfg = {0};
+
 // Network Process Inspector Modal state & async IP enrichment cache
 static bool g_net_detail_active = false;
 static pid_t g_net_detail_pid = 0;
@@ -1639,6 +1666,7 @@ static int build_help_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[c / m / p / n]\033[0m    CPU Per-Core/Total (c in PROC) | Quick sort (C/m/p/n)", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Enter] / [z]\033[0m      Inspect item (PROC/NET/BT) / Zoom pane fullscreen", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[t] / [L] / [i]\033[0m    Net Totals / Toggle Status Bar / System Info", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Esc] / [?] / [q]\033[0m  Open Menu (Persist/Quit) / Help / Quit", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "        \033[1;37mPress \033[1;33m'?'\033[1;37m, \033[1;33m[Esc]\033[1;37m, or click anywhere to close this popup\033[0m", box_w, clr);
 
@@ -1675,6 +1703,268 @@ static int build_kill_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
     }
 
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "╰", NULL, "╯", box_w, clr);
+
+    return idx;
+}
+
+// ---------------------------------------------------------------------------
+// Config Persistence (~/.config/xnutop/xnutop.toml) & Escape Menu Modal
+// ---------------------------------------------------------------------------
+static NSString *get_xnutop_config_dir(void) {
+    NSString *home = NSHomeDirectory();
+    if (!home || [home length] == 0) return nil;
+    return [home stringByAppendingPathComponent:@".config/xnutop"];
+}
+
+static NSString *get_xnutop_config_path(void) {
+    NSString *dir = get_xnutop_config_dir();
+    if (!dir) return nil;
+    return [dir stringByAppendingPathComponent:@"xnutop.toml"];
+}
+
+static void save_xnutop_config(void) {
+    NSString *dir = get_xnutop_config_dir();
+    NSString *path = get_xnutop_config_path();
+    if (!dir || !path) return;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) {
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+
+    FILE *fp = fopen([path UTF8String], "w");
+    if (!fp) return;
+
+    fprintf(fp, "# xnutop configuration\n");
+    fprintf(fp, "persist_settings = %s\n", g_persist_settings ? "true" : "false");
+    if (g_persist_settings) {
+        fprintf(fp, "proc_cpu_per_core = %s\n", g_proc_cpu_per_core ? "true" : "false");
+        fprintf(fp, "net_interface = \"%s\"\n", netmon_get_current_ifname());
+        fprintf(fp, "net_show_chart = %s\n", netmon_is_chart_shown() ? "true" : "false");
+        fprintf(fp, "net_lifetime_totals = %s\n", netmon_is_lifetime_totals() ? "true" : "false");
+        fprintf(fp, "show_statusline = %s\n", g_show_statusline ? "true" : "false");
+        fprintf(fp, "proc_sort_col = %d\n", g_proc_sort_col);
+        fprintf(fp, "proc_sort_asc = %s\n", g_proc_sort_asc ? "true" : "false");
+        fprintf(fp, "net_sort_col = %d\n", (int)netmon_get_sort_col());
+        fprintf(fp, "net_sort_desc = %s\n", netmon_get_sort_desc() ? "true" : "false");
+        fprintf(fp, "bt_sort_col = %d\n", (int)bluetooth_get_sort_col());
+        fprintf(fp, "bt_sort_desc = %s\n", bluetooth_get_sort_desc() ? "true" : "false");
+    }
+    fclose(fp);
+}
+
+static void save_xnutop_config_if_persisted(void) {
+    if (g_persist_settings) {
+        save_xnutop_config();
+    }
+}
+
+static void parse_cfg_trim(char *s) {
+    if (!s) return;
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
+}
+
+static bool parse_cfg_bool(const char *v) {
+    return (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0 || strcasecmp(v, "yes") == 0);
+}
+
+static void load_xnutop_config(void) {
+    memset(&g_loaded_subsys_cfg, 0, sizeof(g_loaded_subsys_cfg));
+    NSString *path = get_xnutop_config_path();
+    if (!path) return;
+    FILE *fp = fopen([path UTF8String], "r");
+    if (!fp) return;
+
+    bool persist = false;
+    bool proc_per_core = g_proc_cpu_per_core;
+    bool statusline = g_show_statusline;
+    int  proc_scol = g_proc_sort_col;
+    int  proc_sasc = g_proc_sort_asc;
+
+    LoadedSubsysConfig sub;
+    memset(&sub, 0, sizeof(sub));
+
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = '\0';
+        parse_cfg_trim(line);
+        if (!line[0]) continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *k = line;
+        char *v = eq + 1;
+        parse_cfg_trim(k);
+        parse_cfg_trim(v);
+        size_t vlen = strlen(v);
+        if (vlen >= 2 && ((v[0] == '"' && v[vlen - 1] == '"') || (v[0] == '\'' && v[vlen - 1] == '\''))) {
+            v[vlen - 1] = '\0';
+            v++;
+        }
+
+        if (strcmp(k, "persist_settings") == 0) {
+            persist = parse_cfg_bool(v);
+        } else if (strcmp(k, "proc_cpu_per_core") == 0) {
+            proc_per_core = parse_cfg_bool(v);
+        } else if (strcmp(k, "show_statusline") == 0) {
+            statusline = parse_cfg_bool(v);
+        } else if (strcmp(k, "proc_sort_col") == 0) {
+            int col = atoi(v);
+            if (col >= 0 && col < 4) proc_scol = col;
+        } else if (strcmp(k, "proc_sort_asc") == 0) {
+            proc_sasc = parse_cfg_bool(v) ? 1 : 0;
+        } else if (strcmp(k, "net_interface") == 0 && v[0]) {
+            sub.has_net_if = true;
+            snprintf(sub.net_ifname, sizeof(sub.net_ifname), "%s", v);
+        } else if (strcmp(k, "net_show_chart") == 0) {
+            sub.has_net_chart = true;
+            sub.net_show_chart = parse_cfg_bool(v);
+        } else if (strcmp(k, "net_lifetime_totals") == 0) {
+            sub.has_net_totals = true;
+            sub.net_lifetime_totals = parse_cfg_bool(v);
+        } else if (strcmp(k, "net_sort_col") == 0) {
+            sub.has_net_sort = true;
+            sub.net_sort_col = atoi(v);
+        } else if (strcmp(k, "net_sort_desc") == 0) {
+            sub.net_sort_desc = parse_cfg_bool(v);
+        } else if (strcmp(k, "bt_sort_col") == 0) {
+            sub.has_bt_sort = true;
+            sub.bt_sort_col = atoi(v);
+        } else if (strcmp(k, "bt_sort_desc") == 0) {
+            sub.bt_sort_desc = parse_cfg_bool(v);
+        }
+    }
+    fclose(fp);
+
+    g_persist_settings = persist;
+    if (persist) {
+        g_proc_cpu_per_core = proc_per_core;
+        g_show_statusline = statusline;
+        g_proc_sort_col = proc_scol;
+        g_proc_sort_asc = proc_sasc;
+        g_loaded_subsys_cfg = sub;
+    }
+}
+
+static void apply_loaded_subsys_config(void) {
+    if (!g_persist_settings) return;
+    if (g_loaded_subsys_cfg.has_net_if && g_loaded_subsys_cfg.net_ifname[0]) {
+        netmon_set_interface(g_loaded_subsys_cfg.net_ifname);
+    }
+    if (g_loaded_subsys_cfg.has_net_chart) {
+        netmon_set_chart_shown(g_loaded_subsys_cfg.net_show_chart);
+    }
+    if (g_loaded_subsys_cfg.has_net_totals) {
+        netmon_set_totals(g_loaded_subsys_cfg.net_lifetime_totals);
+    }
+    if (g_loaded_subsys_cfg.has_net_sort) {
+        netmon_set_sort_state((NetSortColumn)g_loaded_subsys_cfg.net_sort_col, g_loaded_subsys_cfg.net_sort_desc);
+    }
+    if (g_loaded_subsys_cfg.has_bt_sort) {
+        bluetooth_set_sort_state((BtSortColumn)g_loaded_subsys_cfg.bt_sort_col, g_loaded_subsys_cfg.bt_sort_desc);
+    }
+}
+
+static void append_menu_button(char lines[][LINE_BUFFER_LEN], int *idx, int box_w,
+                               const char *bdr_clr, int btn_w, const char *label, bool active) {
+    int inner_w = box_w - 2;
+    int left_pad = (inner_w - btn_w) / 2;
+    if (left_pad < 0) left_pad = 0;
+
+    // Inactive: white outline + white FG text; Active: solid white BG (255) + black FG text (232)
+    const char *btn_style = active ? "\033[48;5;255;38;5;232;1m" : "\033[38;5;255;1m";
+
+    char hbar[256] = {0};
+    int hoff = 0;
+    for (int i = 0; i < btn_w - 2 && hoff < (int)sizeof(hbar) - 4; i++) {
+        hoff += snprintf(hbar + hoff, sizeof(hbar) - (size_t)hoff, "─");
+    }
+
+    char top_row[LINE_BUFFER_LEN], mid_row[LINE_BUFFER_LEN], bot_row[LINE_BUFFER_LEN];
+    snprintf(top_row, sizeof(top_row), "%*s%s╭%s╮\033[0m", left_pad, "", btn_style, hbar);
+
+    int lbl_w = term_display_width(label);
+    int btn_inner = btn_w - 2;
+    int l_pad = (btn_inner - lbl_w) / 2;
+    if (l_pad < 0) l_pad = 0;
+    int r_pad = btn_inner - lbl_w - l_pad;
+    if (r_pad < 0) r_pad = 0;
+    snprintf(mid_row, sizeof(mid_row), "%*s%s│%*s%s%*s│\033[0m",
+             left_pad, "", btn_style, l_pad, "", label, r_pad, "");
+
+    snprintf(bot_row, sizeof(bot_row), "%*s%s╰%s╯\033[0m", left_pad, "", btn_style, hbar);
+
+    format_modal_row_clr(lines[(*idx)++], LINE_BUFFER_LEN, top_row, box_w, bdr_clr);
+    format_modal_row_clr(lines[(*idx)++], LINE_BUFFER_LEN, mid_row, box_w, bdr_clr);
+    format_modal_row_clr(lines[(*idx)++], LINE_BUFFER_LEN, bot_row, box_w, bdr_clr);
+}
+
+static int build_menu_modal(char lines[64][LINE_BUFFER_LEN], int box_w) {
+    const char *clr = "\033[1;36m";
+    int inner_w = box_w - 2;
+    int idx = 0;
+
+    static const char *kLogo[6] = {
+        "██╗  ██╗███╗   ██╗██╗   ██╗████████╗ ██████╗ ██████╗ ",
+        "╚██╗██╔╝████╗  ██║██║   ██║╚══██╔══╝██╔═══██╗██╔══██╗",
+        " ╚███╔╝ ██╔██╗ ██║██║   ██║   ██║   ██║   ██║██████╔╝",
+        " ██╔██╗ ██║╚████║██║   ██║   ██║   ██║   ██║██╔═══╝ ",
+        "██╔╝ ██╗██║ ╚███║╚██████╔╝   ██║   ╚██████╔╝██║     ",
+        "╚═╝  ╚═╝╚═╝  ╚══╝ ╚═════╝    ╚═╝    ╚═════╝ ╚═╝     "
+    };
+
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "╭", "── XNUTOP MENU ", "╮", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
+
+    if (inner_w >= 55) {
+        int lpad = (inner_w - 53) / 2;
+        if (lpad < 0) lpad = 0;
+        for (int i = 0; i < 6; i++) {
+            char row[LINE_BUFFER_LEN];
+            const char *lclr = (i < 2) ? "\033[1;36m" : ((i < 4) ? "\033[1;38;5;117m" : "\033[1;37m");
+            snprintf(row, sizeof(row), "%*s%s%s\033[0m", lpad, "", lclr, kLogo[i]);
+            format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, row, box_w, clr);
+        }
+    } else {
+        const char *compact = "X N U T O P";
+        int lpad = (inner_w - term_display_width(compact)) / 2;
+        if (lpad < 0) lpad = 0;
+        char row[LINE_BUFFER_LEN];
+        snprintf(row, sizeof(row), "%*s\033[1;36m%s\033[0m", lpad, "", compact);
+        format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, row, box_w, clr);
+    }
+
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "├", NULL, "┤", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
+
+    int btn_w = (inner_w >= 40) ? 34 : (inner_w > 6 ? inner_w - 4 : inner_w);
+    char persist_lbl[64];
+    snprintf(persist_lbl, sizeof(persist_lbl), "[%s]  Persist Settings", g_persist_settings ? "✓" : " ");
+
+    g_menu_btn0_rel_y = idx;
+    append_menu_button(lines, &idx, box_w, clr, btn_w, persist_lbl, g_menu_selected == 0);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
+    g_menu_btn1_rel_y = idx;
+    append_menu_button(lines, &idx, box_w, clr, btn_w, "Quit", g_menu_selected == 1);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
+
+    format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "├", NULL, "┤", box_w, clr);
+    const char *hint = "[↑/↓] Navigate   [Enter/Space] Select   [Esc] Close";
+    int hpad = (inner_w - term_display_width(hint)) / 2;
+    if (hpad < 1) hpad = 1;
+    char ftr[LINE_BUFFER_LEN];
+    snprintf(ftr, sizeof(ftr), "%*s\033[38;5;246m%s\033[0m", hpad, "", hint);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, ftr, box_w, clr);
     format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "╰", NULL, "╯", box_w, clr);
 
     return idx;
@@ -3871,7 +4161,7 @@ render_viewport:
         // Move cursor to home (row 1, col 1)
         fputs("\033[H", stdout);
 
-        bool has_modal = (g_show_hint || g_kill_confirm_active || g_proc_detail_active || g_net_detail_active || g_bt_detail_active);
+        bool has_modal = (g_show_hint || g_menu_active || g_kill_confirm_active || g_proc_detail_active || g_net_detail_active || g_bt_detail_active);
         char modal_lines[64][LINE_BUFFER_LEN];
         int modal_count = 0;
         int box_w = 0, pad_x = 0, pad_y = 0;
@@ -3880,6 +4170,15 @@ render_viewport:
             pad_x = (cols - box_w) / 2;
             modal_count = build_kill_modal(modal_lines, box_w);
             pad_y = (visible_height - modal_count) / 2;
+        } else if (g_menu_active) {
+            box_w = (cols >= 72) ? 66 : (cols > 10 ? cols - 4 : cols);
+            if (box_w < 40 && cols >= 42) box_w = 40;
+            pad_x = (cols - box_w) / 2;
+            modal_count = build_menu_modal(modal_lines, box_w);
+            pad_y = (visible_height - modal_count) / 2;
+            g_menu_last_box_w = box_w;
+            g_menu_last_pad_x = pad_x;
+            g_menu_last_pad_y = pad_y;
         } else if (g_proc_detail_active) {
             box_w = (cols >= 122) ? 114 : (cols > 12 ? cols - 6 : cols);
             if (box_w < 68 && cols >= 70) box_w = 68;
@@ -3957,6 +4256,9 @@ render_viewport:
             if (g_kill_confirm_active) {
                 snprintf(status_left, sizeof(status_left),
                          " 🎹 \x1b[1m\x1b[38;5;124mKILL CONFIRM:\x1b[22m \x1b[38;5;244m[y/Enter] Send SIGKILL (-9) | [n/Esc] Cancel\x1b[39m");
+            } else if (g_menu_active) {
+                snprintf(status_left, sizeof(status_left),
+                         " 🎹 \x1b[1mMENU:\x1b[22m \x1b[38;5;244m[↑/↓] Navigate | [Enter/Space] Toggle/Activate | [Esc] Close Menu\x1b[39m");
             } else if (g_proc_detail_active) {
                 snprintf(status_left, sizeof(status_left),
                          " 🎹 \x1b[1mPROC INSPECTOR:\x1b[22m \x1b[38;5;244mPID %d (%s) | [↑/↓/Wheel] Scroll | [k] Kill (-9) | [Esc] Close\x1b[39m",
@@ -3977,7 +4279,7 @@ render_viewport:
                          " 🎹 \x1b[1m\x1b[38;5;124mSEARCH:\x1b[22m \x1b[38;5;244mType filter text | [Enter] Apply | [Backspace] Delete | [Esc] Clear\x1b[39m");
             } else {
                 snprintf(status_left, sizeof(status_left),
-                         " 🎹 \x1b[1mBINDS:\x1b[22m \x1b[38;5;244m[Tab] Section | [←/→] IF/Panes | [↑/↓] Select | [Enter] Inspect | [z] Zoom | [/] Search | [k] Kill | [i] Info | [L] Bar | [?] Help | [q] Quit\x1b[39m");
+                         " 🎹 \x1b[1mBINDS:\x1b[22m \x1b[38;5;244m[Tab] Section | [←/→] IF/Panes | [↑/↓] Select | [Enter] Inspect | [z] Zoom | [/] Search | [k] Kill | [i] Info | [L] Bar | [Esc] Menu | [?] Help\x1b[39m");
             }
 
             if (g_zoomed) {
@@ -4400,6 +4702,7 @@ int main(int argc, char **argv) {
         }
         if (parse_args(argc, argv) != 0) return 1;
         ensure_mac_cache_dir();
+        load_xnutop_config();
 
         signal(SIGINT, handle_int);
         signal(SIGTERM, handle_int);
@@ -4431,6 +4734,9 @@ int main(int argc, char **argv) {
         // Initialize and warm up network monitor
         netmon_init();
         netmon_poll();
+
+        // Apply saved config preferences (e.g. network interface, sort orders) after init
+        apply_loaded_subsys_config();
 
         if (!g_once) {
             g_net_running = true;
@@ -4597,6 +4903,56 @@ int main(int argc, char **argv) {
                                 } else {
                                     g_show_info = false;
                                     g_need_render = 1;
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Handle Escape Menu Modal
+                        if (g_menu_active) {
+                            if (ch == 'q' || ch == 'Q' || ch == 3) {
+                                g_running = 0;
+                            } else if (ch == '\t') {
+                                g_menu_selected = (g_menu_selected == 0) ? 1 : 0;
+                            } else if (ch == '\n' || ch == '\r' || ch == ' ') {
+                                if (g_menu_selected == 0) {
+                                    g_persist_settings = !g_persist_settings;
+                                    save_xnutop_config();
+                                } else {
+                                    g_running = 0;
+                                }
+                            } else if (ch == 27) {
+                                struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
+                                if (poll(&pfd2, 1, 25) > 0) {
+                                    char seq[32];
+                                    int n = (int)read(STDIN_FILENO, seq, sizeof(seq) - 1);
+                                    if (n > 0) {
+                                        seq[n] = '\0';
+                                        if ((seq[0] == '[' && (seq[1] == 'A' || seq[1] == 'B' || seq[1] == 'Z'))) {
+                                            g_menu_selected = (g_menu_selected == 0) ? 1 : 0;
+                                        } else if (seq[0] == '[' && seq[1] == '<') {
+                                            int btn = 0, px = 0, py = 0;
+                                            char mode = 0;
+                                            if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M' && btn == 0) {
+                                                int bx0 = g_menu_last_pad_x + 1;
+                                                int bx1 = g_menu_last_pad_x + g_menu_last_box_w;
+                                                int b0_top = g_menu_last_pad_y + g_menu_btn0_rel_y + 1;
+                                                int b1_top = g_menu_last_pad_y + g_menu_btn1_rel_y + 1;
+                                                if (px >= bx0 && px <= bx1 && py >= b0_top && py <= b0_top + 2) {
+                                                    g_menu_selected = 0;
+                                                    g_persist_settings = !g_persist_settings;
+                                                    save_xnutop_config();
+                                                } else if (px >= bx0 && px <= bx1 && py >= b1_top && py <= b1_top + 2) {
+                                                    g_menu_selected = 1;
+                                                    g_running = 0;
+                                                } else if (px < bx0 || px > bx1 || py < g_menu_last_pad_y + 1) {
+                                                    g_menu_active = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    g_menu_active = false;
                                 }
                             }
                             continue;
@@ -4903,6 +5259,7 @@ int main(int argc, char **argv) {
                             } else if (g_current_section == SEC_BT_DEVICES) {
                                 bluetooth_cycle_sort();
                             }
+                            save_xnutop_config_if_persisted();
                         } else if (ch == 'r' || ch == 'R') { // Reverse sort
                             if (g_current_section == SEC_PROC) {
                                 g_proc_sort_asc = !g_proc_sort_asc;
@@ -4912,12 +5269,14 @@ int main(int argc, char **argv) {
                             } else if (g_current_section == SEC_BT_DEVICES) {
                                 bluetooth_toggle_sort_dir();
                             }
+                            save_xnutop_config_if_persisted();
                         } else if (ch == 'c') { // Toggle CPU TOTAL vs PER CORE in PROC, or Sort CONN in NET
                             if (g_current_section == SEC_PROC) {
                                 g_proc_cpu_per_core = !g_proc_cpu_per_core;
                             } else if (g_current_section == SEC_NET_PROC) {
                                 netmon_set_sort(NET_SORT_CONNS);
                             }
+                            save_xnutop_config_if_persisted();
                         } else if (ch == 'C') { // Sort by CPU% (proc) or CONN (net)
                             if (g_current_section == SEC_PROC) {
                                 if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
@@ -4926,11 +5285,13 @@ int main(int argc, char **argv) {
                             } else if (g_current_section == SEC_NET_PROC) {
                                 netmon_set_sort(NET_SORT_CONNS);
                             }
+                            save_xnutop_config_if_persisted();
                         } else if (ch == 'm' || ch == 'M') { // Sort by MEM%
                             if (g_current_section == SEC_PROC) {
                                 if (g_proc_sort_col == 1) g_proc_sort_asc = !g_proc_sort_asc;
                                 else { g_proc_sort_col = 1; g_proc_sort_asc = 0; }
                                 qsort(g_filtered_procs, (size_t)g_filtered_count, sizeof(ProcessEntry), proc_compare);
+                                save_xnutop_config_if_persisted();
                             }
                         } else if (ch == 'p' || ch == 'P') { // Sort by PID (proc/net) or TYPE (bt)
                             if (g_current_section == SEC_PROC) {
@@ -4942,6 +5303,7 @@ int main(int argc, char **argv) {
                             } else if (g_current_section == SEC_BT_DEVICES) {
                                 bluetooth_set_sort(BT_SORT_TYPE);
                             }
+                            save_xnutop_config_if_persisted();
                         } else if (ch == 'n' || ch == 'N') { // Sort by Name
                             if (g_current_section == SEC_PROC) {
                                 if (g_proc_sort_col == 3) g_proc_sort_asc = !g_proc_sort_asc;
@@ -4952,21 +5314,26 @@ int main(int argc, char **argv) {
                             } else if (g_current_section == SEC_BT_DEVICES) {
                                 bluetooth_set_sort(BT_SORT_NAME);
                             }
+                            save_xnutop_config_if_persisted();
                         } else if (ch == 'd' || ch == 'D') { // Sort by DOWN rate
                             if (g_current_section == SEC_NET_PROC) {
                                 netmon_set_sort(NET_SORT_DOWN_RATE);
+                                save_xnutop_config_if_persisted();
                             }
                         } else if (ch == 'u' || ch == 'U') { // Sort by UP rate
                             if (g_current_section == SEC_NET_PROC) {
                                 netmon_set_sort(NET_SORT_UP_RATE);
+                                save_xnutop_config_if_persisted();
                             }
                         } else if (ch == 'x' || ch == 'X') { // Sort by TOT RX
                             if (g_current_section == SEC_NET_PROC) {
                                 netmon_set_sort(NET_SORT_TOTAL_RX);
+                                save_xnutop_config_if_persisted();
                             }
                         } else if (ch == 'y' || ch == 'Y') { // Sort by TOT TX
                             if (g_current_section == SEC_NET_PROC) {
                                 netmon_set_sort(NET_SORT_TOTAL_TX);
+                                save_xnutop_config_if_persisted();
                             }
                         } else if (ch == 't' || ch == 'T') { // Toggle totals (net) or Sort by STATUS (bt)
                             if (g_current_section == SEC_NET_PROC) {
@@ -4974,13 +5341,16 @@ int main(int argc, char **argv) {
                             } else if (g_current_section == SEC_BT_DEVICES) {
                                 bluetooth_set_sort(BT_SORT_STATUS);
                             }
+                            save_xnutop_config_if_persisted();
                         } else if (ch == 'a' || ch == 'A') { // Sort by ADDRESS (bt)
                             if (g_current_section == SEC_BT_DEVICES) {
                                 bluetooth_set_sort(BT_SORT_ADDR);
+                                save_xnutop_config_if_persisted();
                             }
                         } else if (ch == 'l' || ch == 'L') { // Toggle bottom statusline
                             g_show_statusline = !g_show_statusline;
                             g_need_render = 1;
+                            save_xnutop_config_if_persisted();
                         } else if (ch == 'z' || ch == 'Z') { // Toggle fullscreen tmux-style zoom for PROC / NET_PROC / BLUETOOTH
                             if (g_zoomed) {
                                 g_zoomed = false;
@@ -4994,6 +5364,7 @@ int main(int argc, char **argv) {
                             }
                         } else if (ch == 'g' || ch == 'G') { // Toggle network chart
                             netmon_toggle_chart();
+                            save_xnutop_config_if_persisted();
                         } else if (ch == '\n' || ch == '\r' || ch == ' ') {
                             if (g_current_section == SEC_PROC && (ch == '\n' || ch == '\r') &&
                                 g_filtered_count > 0 && g_proc_selected >= 0 && g_proc_selected < g_filtered_count) {
@@ -5047,12 +5418,14 @@ int main(int argc, char **argv) {
                                     } else if (seq[0] == '[' && seq[1] == 'C') { // Right arrow
                                         if (g_current_section == SEC_NET_CHART) {
                                             netmon_next_interface();
+                                            save_xnutop_config_if_persisted();
                                         } else if (g_current_section < SEC_PROC) {
                                             g_current_section = SEC_PROC;
                                         }
                                     } else if (seq[0] == '[' && seq[1] == 'D') { // Left arrow
                                         if (g_current_section == SEC_NET_CHART) {
                                             netmon_prev_interface();
+                                            save_xnutop_config_if_persisted();
                                         } else if (g_current_section >= SEC_PROC) {
                                             g_current_section = SEC_CPU_CORES;
                                         }
@@ -5184,6 +5557,7 @@ int main(int argc, char **argv) {
                                                                 else { g_proc_sort_col = 1; g_proc_sort_asc = 0; }
                                                             }
                                                             qsort(g_filtered_procs, (size_t)g_filtered_count, sizeof(ProcessEntry), proc_compare);
+                                                            save_xnutop_config_if_persisted();
                                                         } else {
                                                             int row_idx = py - (g_sec_start[SEC_PROC] - g_view_scroll + 4);
                                                             if (row_idx >= 0) {
@@ -5239,6 +5613,7 @@ int main(int argc, char **argv) {
                                                             } else if (rx >= c_tx_start && rx <= c_tx_end) {
                                                                 netmon_set_sort(NET_SORT_TOTAL_TX);
                                                             }
+                                                            save_xnutop_config_if_persisted();
                                                         } else {
                                                             int row_idx = py - (g_sec_start[SEC_NET_PROC] - g_view_scroll + 4);
                                                             if (row_idx >= 0) {
@@ -5271,6 +5646,7 @@ int main(int argc, char **argv) {
                                                         int net_chart_hdr_row = g_sec_start[SEC_NET_CHART] - g_view_scroll + 1;
                                                         if (py == net_chart_hdr_row && px > cur_left_w - 20) {
                                                             netmon_next_interface();
+                                                            save_xnutop_config_if_persisted();
                                                         }
                                                     } else if (py >= g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 1) {
                                                         g_current_section = SEC_BT_DEVICES;
@@ -5296,6 +5672,7 @@ int main(int argc, char **argv) {
                                                             } else if (px > b_sig_end && px <= b_addr_end) {
                                                                 bluetooth_set_sort(BT_SORT_ADDR);
                                                             }
+                                                            save_xnutop_config_if_persisted();
                                                         } else {
                                                             int row_idx = py - (g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 4);
                                                             if (row_idx >= 0) {
@@ -5320,14 +5697,14 @@ int main(int argc, char **argv) {
                             } else {
                                 if (g_show_hint) {
                                     g_show_hint = false;
-                                } else if (g_zoomed) {
-                                    g_zoomed = false;
-                                    g_need_render = 1;
                                 } else if (g_search_query[0] != '\0') {
                                     g_search_query[0] = '\0';
                                     g_proc_selected = 0;
                                     g_proc_scroll = 0;
                                     apply_process_filter();
+                                } else {
+                                    g_menu_active = true;
+                                    g_menu_selected = 0;
                                 }
                             }
                         }

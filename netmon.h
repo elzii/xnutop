@@ -58,10 +58,13 @@ void netmon_scroll_by(int delta);
 /* Toggles & Options */
 void netmon_cycle_sort(void);
 void netmon_set_sort(NetSortColumn col);
+void netmon_set_sort_state(NetSortColumn col, bool desc);
 void netmon_toggle_sort_dir(void);
 void netmon_toggle_totals(void);
+void netmon_set_totals(bool lifetime);
 void netmon_toggle_drawer(void);
 void netmon_toggle_chart(void);
+void netmon_set_chart_shown(bool shown);
 
 bool netmon_is_drawer_open(void);
 bool netmon_is_chart_shown(void);
@@ -72,6 +75,7 @@ bool netmon_get_sort_desc(void);
 /* Interface Selection */
 void netmon_next_interface(void);
 void netmon_prev_interface(void);
+void netmon_set_interface(const char *ifname);
 const char *netmon_get_current_ifname(void);
 
 /* Current Rates & Totals */
