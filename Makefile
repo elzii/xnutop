@@ -2,7 +2,7 @@
 
 CC      ?= clang
 CFLAGS  ?= -std=c99 -Wall -Wextra -O2 -DXNU_INFO_EMBEDDED
-LDLIBS  := -framework Foundation -framework CoreServices -framework IOKit -framework CoreFoundation -framework IOBluetooth -framework SystemConfiguration -framework Metal -framework CoreGraphics -framework CoreAudio -lpthread
+LDLIBS  := -framework Foundation -framework CoreServices -framework IOKit -framework CoreFoundation -framework IOBluetooth -framework CoreBluetooth -framework SystemConfiguration -framework Metal -framework CoreGraphics -framework CoreAudio -lpthread
 TARGET  := xnutop
 SRC     := main.m netmon.c bluetooth.m xnu_info.m
 

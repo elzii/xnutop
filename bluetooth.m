@@ -3,7 +3,9 @@
 
 #import <Foundation/Foundation.h>
 #import <IOBluetooth/IOBluetooth.h>
+#import <CoreBluetooth/CoreBluetooth.h>
 #import <IOKit/IOKitLib.h>
+#import <objc/message.h>
 #import <pthread.h>
 #import <sys/time.h>
 #import <string.h>
@@ -37,8 +39,18 @@ static volatile bool g_worker_running = false;
 @interface BtScannerDelegate : NSObject <IOBluetoothDeviceInquiryDelegate>
 @end
 
+@interface CbRssiMonitor : NSObject <CBCentralManagerDelegate, CBPeripheralDelegate>
+@property (strong) CBCentralManager *cm;
+@property (strong) NSMutableArray<CBPeripheral *> *tracked;
+@property (assign) BOOL scanning;
+- (void)pollConnectedAndScan:(BOOL)shouldScan;
+- (void)shutdown;
+@end
+
 static BtScannerDelegate *g_scanner_del = nil;
 static IOBluetoothDeviceInquiry *g_inquiry = nil;
+static CbRssiMonitor *g_cb_monitor = nil;
+static dispatch_queue_t g_cb_queue = nil;
 
 static double get_now_sec(void) {
     struct timeval tv;
@@ -239,6 +251,121 @@ static int compare_bt_devices(const void *a, const void *b) {
 }
 @end
 
+static void apply_cb_rssi_update(CBCentralManager *central, CBPeripheral *peripheral, NSString *advName, int rssiVal) {
+    if (rssiVal >= 0 || rssiVal < -127) return;
+
+    char addrBuf[32] = {0};
+    SEL sAddr = NSSelectorFromString(@"retrieveAddressForPeripheral:");
+    if (central && [central respondsToSelector:sAddr]) {
+        id addrObj = ((id (*)(id, SEL, id))objc_msgSend)(central, sAddr, peripheral);
+        if ([addrObj isKindOfClass:[NSData class]] && [(NSData *)addrObj length] == 6) {
+            const uint8_t *b = (const uint8_t *)[(NSData *)addrObj bytes];
+            snprintf(addrBuf, sizeof(addrBuf), "%02x-%02x-%02x-%02x-%02x-%02x",
+                     b[0], b[1], b[2], b[3], b[4], b[5]);
+        }
+    }
+
+    const char *pName = (peripheral.name && [peripheral.name length] > 0) ? [peripheral.name UTF8String] : NULL;
+    const char *aName = (advName && [advName length] > 0) ? [advName UTF8String] : NULL;
+    const char *matchName = pName ? pName : aName;
+
+    double now = get_now_sec();
+    pthread_mutex_lock(&g_bt_mutex);
+    BtDeviceRecord *target = NULL;
+    if (addrBuf[0]) {
+        for (int i = 0; i < g_device_count; i++) {
+            if (strcasecmp(g_devices[i].address, addrBuf) == 0) {
+                target = &g_devices[i];
+                break;
+            }
+        }
+    }
+    if (!target && matchName) {
+        for (int i = 0; i < g_device_count; i++) {
+            if (strcasecmp(g_devices[i].name, matchName) == 0) {
+                target = &g_devices[i];
+                break;
+            }
+        }
+    }
+    if (target) {
+        record_bt_rssi(target, rssiVal);
+        target->in_range = true;
+        target->last_seen = now;
+    }
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+@implementation CbRssiMonitor
+- (void)pollConnectedAndScan:(BOOL)shouldScan {
+    if (!self.cm || self.cm.state != CBManagerStatePoweredOn) return;
+    NSArray<CBUUID *> *uuids = @[
+        [CBUUID UUIDWithString:@"1800"],
+        [CBUUID UUIDWithString:@"1801"],
+        [CBUUID UUIDWithString:@"180A"],
+        [CBUUID UUIDWithString:@"180F"],
+        [CBUUID UUIDWithString:@"1812"],
+        [CBUUID UUIDWithString:@"1813"],
+        [CBUUID UUIDWithString:@"1843"],
+        [CBUUID UUIDWithString:@"1844"]
+    ];
+    NSArray<CBPeripheral *> *conn = [self.cm retrieveConnectedPeripheralsWithServices:uuids];
+    self.tracked = [NSMutableArray arrayWithArray:conn];
+    for (CBPeripheral *p in conn) {
+        p.delegate = self;
+        if (p.state == CBPeripheralStateConnected) {
+            [p readRSSI];
+        } else {
+            [self.cm connectPeripheral:p options:nil];
+        }
+    }
+    if (shouldScan && !self.scanning) {
+        [self.cm scanForPeripheralsWithServices:nil options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
+        self.scanning = YES;
+    } else if (!shouldScan && self.scanning) {
+        [self.cm stopScan];
+        self.scanning = NO;
+    }
+}
+
+- (void)shutdown {
+    if (self.cm && self.scanning) {
+        [self.cm stopScan];
+        self.scanning = NO;
+    }
+    for (CBPeripheral *p in self.tracked) {
+        p.delegate = nil;
+    }
+    [self.tracked removeAllObjects];
+    self.cm.delegate = nil;
+    self.cm = nil;
+}
+
+- (void)centralManagerDidUpdateState:(CBCentralManager *)central {
+    if (central.state == CBManagerStatePoweredOn && g_worker_running) {
+        [self pollConnectedAndScan:YES];
+    }
+}
+
+- (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {
+    (void)central;
+    peripheral.delegate = self;
+    [peripheral readRSSI];
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral didReadRSSI:(NSNumber *)RSSI error:(NSError *)error {
+    if (error || !RSSI) return;
+    apply_cb_rssi_update(self.cm, peripheral, nil, [RSSI intValue]);
+}
+
+- (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)peripheral
+     advertisementData:(NSDictionary<NSString *, id> *)advertisementData RSSI:(NSNumber *)RSSI {
+    if (!RSSI) return;
+    NSString *advName = [advertisementData objectForKey:CBAdvertisementDataLocalNameKey];
+    apply_cb_rssi_update(central, peripheral, advName, [RSSI intValue]);
+}
+@end
+
 static void internal_poll_paired(void) {
     @autoreleasepool {
         IOBluetoothHostController *hc = [IOBluetoothHostController defaultController];
@@ -292,6 +419,12 @@ static void *bt_background_worker(void *arg) {
         [g_inquiry setSearchType:kIOBluetoothDeviceSearchClassic];
         [g_inquiry setInquiryLength:3];
         [g_inquiry setUpdateNewDeviceNames:YES];
+        g_cb_queue = dispatch_queue_create("xnutop.cb.rssi", DISPATCH_QUEUE_SERIAL);
+        g_cb_monitor = [[CbRssiMonitor alloc] init];
+        g_cb_monitor.tracked = [NSMutableArray array];
+        g_cb_monitor.cm = [[CBCentralManager alloc] initWithDelegate:g_cb_monitor
+                                                               queue:g_cb_queue
+                                                             options:@{CBCentralManagerOptionShowPowerAlertKey: @NO}];
         if (old_stderr >= 0) {
             dup2(old_stderr, STDERR_FILENO);
             close(old_stderr);
@@ -299,6 +432,13 @@ static void *bt_background_worker(void *arg) {
 
         while (g_worker_running) {
             internal_poll_paired();
+
+            if (g_cb_monitor && g_cb_queue) {
+                BOOL do_scan = g_powered_on ? YES : NO;
+                dispatch_async(g_cb_queue, ^{
+                    [g_cb_monitor pollConnectedAndScan:do_scan];
+                });
+            }
 
             // Run an inquiry burst
             if (g_powered_on) {
@@ -351,6 +491,12 @@ void bluetooth_cleanup(void) {
         g_inquiry = nil;
     }
     pthread_join(g_worker_thread, NULL);
+    if (g_cb_monitor && g_cb_queue) {
+        dispatch_sync(g_cb_queue, ^{
+            [g_cb_monitor shutdown];
+        });
+        g_cb_monitor = nil;
+    }
     if (old_stderr >= 0) {
         dup2(old_stderr, STDERR_FILENO);
         close(old_stderr);

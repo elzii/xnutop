@@ -72,11 +72,11 @@
   - Socket inspection via `proc_pidinfo(PROC_PIDLISTFDS)` for TCP/UDP connections.
   - Network process table formatting, multi-column sorting, `▐` scrollbar, ASCII/Braille chart rendering, and `utf8_char_step` / `term_display_width` (`wcwidth` + `U+FE0F` emoji presentation handling).
 - **`bluetooth.m` / `bluetooth.h`**:
-  - Native macOS `IOBluetooth` integration using `IOBluetoothDeviceInquiry`.
-  - Scans paired and nearby Bluetooth devices, monitors RSSI changes, classifies device classes (Keyboards, Trackpads, Watches, Audio, Phones).
+  - Native macOS `IOBluetooth` (`IOBluetoothDeviceInquiry`) + `CoreBluetooth` (`CbRssiMonitor` via `CBCentralManager` `readRSSI` and BLE scan) integration.
+  - Scans paired and nearby Bluetooth devices, monitors RSSI changes for inquiry responders and connected/advertising BLE peripherals, classifies device classes (Keyboards, Trackpads, Watches, Audio, Phones).
   - Thread-safe table renderer with sorting, `▐` scrollbar, and signal bar formatting.
 - **`Makefile`**:
-  - Builds the binary `xnutop` with Clang (`cc -std=c99 -Wall -Wextra -O2 -DXNU_INFO_EMBEDDED`), linking `Foundation`, `CoreServices`, `IOKit`, `CoreFoundation`, `IOBluetooth`, `SystemConfiguration`, `Metal`, `CoreGraphics`, `CoreAudio`, and `pthread`.
+  - Builds the binary `xnutop` with Clang (`cc -std=c99 -Wall -Wextra -O2 -DXNU_INFO_EMBEDDED`), linking `Foundation`, `CoreServices`, `IOKit`, `CoreFoundation`, `IOBluetooth`, `CoreBluetooth`, `SystemConfiguration`, `Metal`, `CoreGraphics`, `CoreAudio`, and `pthread`.
   - Compiles `main.m`, `netmon.c`, `bluetooth.m`, and `xnu_info.m`.
 - **`TRANSCRIPT.md`**:
   - Human-readable chronological log of the complete agentic development process.
