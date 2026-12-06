@@ -835,11 +835,28 @@ static void collect_cpu_gpu(CpuGpuSnapshot *cg, uint64_t mem_used, uint64_t mem_
 typedef struct {
     pid_t pid;
     uint64_t total_time;
+    uint64_t gpu_time_ns;
     uint64_t mem_bytes;
     char name[64];
     double cpu_pct;
     double mem_pct;
+    bool is_user;
+    bool has_taskinfo;
 } ProcessEntry;
+
+typedef struct {
+    int user_procs;
+    double user_cpu_pct;
+    double user_mem_pct;
+    double user_gpu_pct;
+    int sys_procs;
+    double sys_cpu_pct;
+    double sys_mem_pct;
+    double sys_gpu_pct;
+    bool valid;
+} ProcSummaryStats;
+
+static ProcSummaryStats g_proc_summary = {0};
 
 static ProcessEntry *g_prev_procs = NULL;
 static int g_prev_proc_count = 0;
@@ -978,24 +995,120 @@ static void apply_process_filter(void) {
     }
 }
 
+static int get_logical_cpu_count(void) {
+    static int cached_ncpu = 0;
+    if (cached_ncpu <= 0) {
+        size_t len = sizeof(cached_ncpu);
+        if (sysctlbyname("hw.ncpu", &cached_ncpu, &len, NULL, 0) != 0 || cached_ncpu <= 0) {
+            cached_ncpu = 1;
+        }
+    }
+    return cached_ncpu;
+}
+
+typedef struct {
+    pid_t pid;
+    uint64_t gpu_time_ns;
+} PidGpuTime;
+
+#define MAX_PID_GPU_ENTRIES 512
+
+static uint64_t sum_agx_client_gpu_time(io_registry_entry_t child, char *api_out, size_t api_len) {
+    uint64_t sum_ns = 0;
+    CFTypeRef usageRef = IORegistryEntryCreateCFProperty(child, CFSTR("AppUsage"), kCFAllocatorDefault, 0);
+    if (usageRef && CFGetTypeID(usageRef) == CFArrayGetTypeID()) {
+        CFArrayRef arr = (CFArrayRef)usageRef;
+        CFIndex cnt = CFArrayGetCount(arr);
+        for (CFIndex i = 0; i < cnt; i++) {
+            CFTypeRef elem = CFArrayGetValueAtIndex(arr, i);
+            if (elem && CFGetTypeID(elem) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef d = (CFDictionaryRef)elem;
+                CFNumberRef gpuTime = (CFNumberRef)CFDictionaryGetValue(d, CFSTR("accumulatedGPUTime"));
+                if (gpuTime) {
+                    int64_t val = 0;
+                    CFNumberGetValue(gpuTime, kCFNumberSInt64Type, &val);
+                    if (val > 0) sum_ns += (uint64_t)val;
+                }
+                if (api_out && api_len > 0 && api_out[0] == '\0') {
+                    CFStringRef apiStr = (CFStringRef)CFDictionaryGetValue(d, CFSTR("API"));
+                    if (apiStr && CFGetTypeID(apiStr) == CFStringGetTypeID()) {
+                        CFStringGetCString(apiStr, api_out, (CFIndex)api_len, kCFStringEncodingUTF8);
+                    }
+                }
+            }
+        }
+    }
+    if (usageRef) CFRelease(usageRef);
+    return sum_ns;
+}
+
+static int collect_all_pid_gpu_times(PidGpuTime *entries, int max_entries) {
+    if (!entries || max_entries <= 0) return 0;
+    mach_port_t mainPort = MACH_PORT_NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (IOMainPort(MACH_PORT_NULL, &mainPort) != KERN_SUCCESS) return 0;
+#pragma clang diagnostic pop
+
+    CFMutableDictionaryRef matchDict = IOServiceMatching("AGXAccelerator");
+    if (!matchDict) return 0;
+
+    int count = 0;
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(mainPort, matchDict, &it) == KERN_SUCCESS && it) {
+        io_registry_entry_t agx = 0;
+        while ((agx = IOIteratorNext(it)) != 0) {
+            io_iterator_t childIt = 0;
+            if (IORegistryEntryGetChildIterator(agx, kIOServicePlane, &childIt) == KERN_SUCCESS && childIt) {
+                io_registry_entry_t child = 0;
+                while ((child = IOIteratorNext(childIt)) != 0) {
+                    CFTypeRef creatorRef = IORegistryEntryCreateCFProperty(child, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0);
+                    if (creatorRef && CFGetTypeID(creatorRef) == CFStringGetTypeID()) {
+                        char cbuf[128] = {0};
+                        CFStringGetCString((CFStringRef)creatorRef, cbuf, sizeof(cbuf), kCFStringEncodingUTF8);
+                        int cpid = 0;
+                        if (sscanf(cbuf, "pid %d,", &cpid) == 1 && cpid > 0) {
+                            uint64_t tns = sum_agx_client_gpu_time(child, NULL, 0);
+                            if (tns > 0) {
+                                bool merged = false;
+                                for (int k = 0; k < count; k++) {
+                                    if (entries[k].pid == (pid_t)cpid) {
+                                        entries[k].gpu_time_ns += tns;
+                                        merged = true;
+                                        break;
+                                    }
+                                }
+                                if (!merged && count < max_entries) {
+                                    entries[count].pid = (pid_t)cpid;
+                                    entries[count].gpu_time_ns = tns;
+                                    count++;
+                                }
+                            }
+                        }
+                    }
+                    if (creatorRef) CFRelease(creatorRef);
+                    IOObjectRelease(child);
+                }
+                IOObjectRelease(childIt);
+            }
+            IOObjectRelease(agx);
+        }
+        IOObjectRelease(it);
+    }
+    return count;
+}
+
+static uint64_t lookup_pid_gpu_ns(pid_t pid, const PidGpuTime *entries, int count) {
+    for (int i = 0; i < count; i++) {
+        if (entries[i].pid == pid) return entries[i].gpu_time_ns;
+    }
+    return 0;
+}
+
 static void collect_processes(uint64_t total_ram) {
     uint64_t now_ts = mach_absolute_time();
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
-
-    int numPids = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
-    if (numPids <= 0) return;
-    pid_t *pids = (pid_t *)malloc(sizeof(pid_t) * numPids);
-    if (!pids) return;
-    int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)(sizeof(pid_t) * numPids));
-    int count = bytes / (int)sizeof(pid_t);
-
-    ProcessEntry *curr = (ProcessEntry *)calloc((size_t)count, sizeof(ProcessEntry));
-    if (!curr) {
-        free(pids);
-        return;
-    }
-    int valid = 0;
 
     double elapsed_sec = 0.0;
     if (g_prev_proc_ts > 0 && now_ts > g_prev_proc_ts) {
@@ -1004,52 +1117,162 @@ static void collect_processes(uint64_t total_ram) {
         elapsed_sec = (double)diff_ns / 1000000000.0;
     }
 
+    if (elapsed_sec <= 0.05 && g_prev_procs) {
+        apply_process_filter();
+        return;
+    }
+
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t ksz = 0;
+    if (sysctl(mib, 4, NULL, &ksz, NULL, 0) != 0 || ksz == 0) return;
+    struct kinfo_proc *kprocs = (struct kinfo_proc *)malloc(ksz);
+    if (!kprocs) return;
+    if (sysctl(mib, 4, kprocs, &ksz, NULL, 0) != 0) {
+        free(kprocs);
+        return;
+    }
+    int count = (int)(ksz / sizeof(struct kinfo_proc));
+    if (count <= 0) {
+        free(kprocs);
+        return;
+    }
+
+    ProcessEntry *curr = (ProcessEntry *)calloc((size_t)count, sizeof(ProcessEntry));
+    if (!curr) {
+        free(kprocs);
+        return;
+    }
+    int valid = 0;
+
+    PidGpuTime gpu_map[MAX_PID_GPU_ENTRIES];
+    int gpu_map_cnt = collect_all_pid_gpu_times(gpu_map, MAX_PID_GPU_ENTRIES);
+    uid_t my_uid = getuid();
+    int ncpu = get_logical_cpu_count();
+    bool need_ps_fallback = false;
+
     for (int i = 0; i < count; i++) {
-        pid_t p = pids[i];
+        pid_t p = kprocs[i].kp_proc.p_pid;
         if (p <= 0) continue;
+
+        bool dup = false;
+        for (int k = 0; k < valid; k++) {
+            if (curr[k].pid == p) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        uid_t puid = kprocs[i].kp_eproc.e_ucred.cr_uid;
+        bool is_user = (my_uid >= 500) ? (puid == my_uid) : (puid >= 500 && puid < 65534);
+
+        curr[valid].pid = p;
+        curr[valid].is_user = is_user;
+        curr[valid].gpu_time_ns = lookup_pid_gpu_ns(p, gpu_map, gpu_map_cnt);
+
+        proc_name(p, curr[valid].name, sizeof(curr[valid].name));
+        if (curr[valid].name[0] == '\0' && kprocs[i].kp_proc.p_comm[0] != '\0') {
+            snprintf(curr[valid].name, sizeof(curr[valid].name), "%s", kprocs[i].kp_proc.p_comm);
+        }
+        if (curr[valid].name[0] == '\0') {
+            snprintf(curr[valid].name, sizeof(curr[valid].name), "PID %d", p);
+        }
+
         struct proc_taskinfo ti;
         if (proc_pidinfo(p, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == sizeof(ti)) {
-            curr[valid].pid = p;
-            curr[valid].total_time = ti.pti_total_user + ti.pti_total_system;
+            curr[valid].has_taskinfo = true;
+            curr[valid].total_time = ((ti.pti_total_user + ti.pti_total_system) * tb.numer) / tb.denom;
             curr[valid].mem_bytes = ti.pti_resident_size;
             curr[valid].mem_pct = total_ram > 0 ? ((double)ti.pti_resident_size / (double)total_ram) * 100.0 : 0.0;
-            proc_name(p, curr[valid].name, sizeof(curr[valid].name));
-            if (curr[valid].name[0] == '\0') {
-                snprintf(curr[valid].name, sizeof(curr[valid].name), "PID %d", p);
-            }
 
-            // Compute CPU% vs prev sample
             if (elapsed_sec > 0.05 && g_prev_procs) {
                 for (int j = 0; j < g_prev_proc_count; j++) {
-                    if (g_prev_procs[j].pid == p) {
+                    if (g_prev_procs[j].pid == p && g_prev_procs[j].has_taskinfo) {
                         if (curr[valid].total_time >= g_prev_procs[j].total_time) {
                             uint64_t dt_ns = curr[valid].total_time - g_prev_procs[j].total_time;
-                            double cpu = (double)dt_ns / (elapsed_sec * 1000000000.0) * 100.0;
-                            curr[valid].cpu_pct = cpu;
+                            curr[valid].cpu_pct = (double)dt_ns / (elapsed_sec * 1000000000.0) * 100.0;
                         }
                         break;
                     }
                 }
             }
-            valid++;
+        } else {
+            curr[valid].has_taskinfo = false;
+            need_ps_fallback = true;
+        }
+        valid++;
+    }
+    free(kprocs);
+
+    if (need_ps_fallback) {
+        FILE *fp = popen("ps -axo pid=,pcpu=,rss= 2>/dev/null", "r");
+        if (fp) {
+            char line[256];
+            while (fgets(line, sizeof(line), fp)) {
+                int pid_val = 0;
+                double pcpu = 0.0;
+                unsigned long long rss_kb = 0;
+                if (sscanf(line, " %d %lf %llu", &pid_val, &pcpu, &rss_kb) == 3 && pid_val > 0) {
+                    for (int i = 0; i < valid; i++) {
+                        if (curr[i].pid == (pid_t)pid_val && !curr[i].has_taskinfo) {
+                            curr[i].cpu_pct = pcpu;
+                            curr[i].mem_bytes = (uint64_t)rss_kb * 1024ULL;
+                            curr[i].mem_pct = total_ram > 0 ? ((double)curr[i].mem_bytes / (double)total_ram) * 100.0 : 0.0;
+                            break;
+                        }
+                    }
+                }
+            }
+            pclose(fp);
         }
     }
-    free(pids);
 
-    if (elapsed_sec > 0.05 || !g_prev_procs) {
-        free(g_prev_procs);
-        g_prev_procs = curr;
-        g_prev_proc_count = valid;
-        g_prev_proc_ts = now_ts;
+    ProcSummaryStats summary;
+    memset(&summary, 0, sizeof(summary));
 
-        if (elapsed_sec > 0.05) {
-            g_proc_hist_gen++;
-            for (int i = 0; i < valid; i++) {
-                record_proc_history(curr[i].pid, curr[i].cpu_pct, curr[i].mem_pct, g_proc_hist_gen);
+    for (int i = 0; i < valid; i++) {
+        double gpu_pct = 0.0;
+        if (elapsed_sec > 0.05 && g_prev_procs) {
+            for (int j = 0; j < g_prev_proc_count; j++) {
+                if (g_prev_procs[j].pid == curr[i].pid) {
+                    if (curr[i].gpu_time_ns >= g_prev_procs[j].gpu_time_ns) {
+                        uint64_t gpu_dt_ns = curr[i].gpu_time_ns - g_prev_procs[j].gpu_time_ns;
+                        gpu_pct = (double)gpu_dt_ns / (elapsed_sec * 1000000000.0) * 100.0;
+                    }
+                    break;
+                }
             }
         }
-    } else {
-        free(curr);
+
+        if (curr[i].is_user) {
+            summary.user_procs++;
+            summary.user_cpu_pct += curr[i].cpu_pct / (double)ncpu;
+            summary.user_mem_pct += curr[i].mem_pct;
+            summary.user_gpu_pct += gpu_pct;
+        } else {
+            summary.sys_procs++;
+            summary.sys_cpu_pct += curr[i].cpu_pct / (double)ncpu;
+            summary.sys_mem_pct += curr[i].mem_pct;
+            summary.sys_gpu_pct += gpu_pct;
+        }
+    }
+
+    if (summary.user_cpu_pct > 100.0) summary.user_cpu_pct = 100.0;
+    if (summary.user_mem_pct > 100.0) summary.user_mem_pct = 100.0;
+    if (summary.user_gpu_pct > 100.0) summary.user_gpu_pct = 100.0;
+    if (summary.sys_cpu_pct > 100.0) summary.sys_cpu_pct = 100.0;
+    if (summary.sys_mem_pct > 100.0) summary.sys_mem_pct = 100.0;
+    if (summary.sys_gpu_pct > 100.0) summary.sys_gpu_pct = 100.0;
+    summary.valid = true;
+
+    free(g_prev_procs);
+    g_prev_procs = curr;
+    g_prev_proc_count = valid;
+    g_prev_proc_ts = now_ts;
+    g_proc_summary = summary;
+
+    if (elapsed_sec > 0.05) {
+        g_proc_hist_gen++;
+        for (int i = 0; i < valid; i++) {
+            record_proc_history(curr[i].pid, curr[i].cpu_pct, curr[i].mem_pct, g_proc_hist_gen);
+        }
     }
 
     apply_process_filter();
@@ -1207,15 +1430,40 @@ static void append_bar(char *buf, size_t maxlen, double pct, int width, int tren
     snprintf(buf + off, maxlen - off, "\033[0m");
 }
 
+static void format_proc_summary_center(char *out, size_t maxlen, bool show_pct, const char *sep, const char *fg_restore) {
+    int u_cpu = (int)llround(g_proc_summary.user_cpu_pct);
+    int u_mem = (int)llround(g_proc_summary.user_mem_pct);
+    int u_gpu = (int)llround(g_proc_summary.user_gpu_pct);
+    int s_cpu = (int)llround(g_proc_summary.sys_cpu_pct);
+    int s_mem = (int)llround(g_proc_summary.sys_mem_pct);
+    int s_gpu = (int)llround(g_proc_summary.sys_gpu_pct);
+    const char *pct = show_pct ? "%" : "";
+
+    snprintf(out, maxlen,
+             "👤 \x1b[38;5;220m⊟%s%d \x1b[38;5;126m▣%s%d%s \x1b[38;5;49m⊞%s%d%s \x1b[38;5;39m▨%s%d%s%s🤖 \x1b[38;5;220m▤%s%d \x1b[38;5;126m▣%s%d%s \x1b[38;5;49m⊞%s%d%s \x1b[38;5;39m▨%s%d%s",
+             fg_restore, g_proc_summary.user_procs,
+             fg_restore, u_cpu, pct,
+             fg_restore, u_mem, pct,
+             fg_restore, u_gpu, pct,
+             sep,
+             fg_restore, g_proc_summary.sys_procs,
+             fg_restore, s_cpu, pct,
+             fg_restore, s_mem, pct,
+             fg_restore, s_gpu, pct);
+}
+
 static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex idx, int width) {
     bool active = (g_current_section == idx);
     const char *title = kSectionNames[idx];
+    const char *base_seq = active ? "\x1b[48;5;250;38;5;236;1m" : "\x1b[48;5;236;1;37m";
+    const char *fg_restore = active ? "\x1b[38;5;236;1m" : "\x1b[37;1m";
 
     char left_part[256];
+    char center_part[512] = {0};
     char right_part[512];
 
     if (active) {
-        snprintf(left_part, sizeof(left_part), "  ▶ %s", title);
+        snprintf(left_part, sizeof(left_part), "  %s", title);
         if (idx == SEC_NET_CHART) {
             snprintf(right_part, sizeof(right_part), "◀ %s ▶ ", netmon_get_current_ifname());
         } else if (idx == SEC_PROC) {
@@ -1230,13 +1478,8 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
         } else {
             right_part[0] = '\0';
         }
-        int w_left = term_display_width(left_part);
-        int w_right = term_display_width(right_part);
-        int rem = width - w_left - w_right;
-        if (rem < 1) rem = 1;
-        snprintf(buf, maxlen, "\x1b[48;5;250;38;5;236;1m%s%*s%s\x1b[0m", left_part, rem, "", right_part);
     } else {
-        snprintf(left_part, sizeof(left_part), "    %s", title);
+        snprintf(left_part, sizeof(left_part), "  %s", title);
         if (idx == SEC_NET_CHART) {
             snprintf(right_part, sizeof(right_part), "[%s] ", netmon_get_current_ifname());
         } else if (idx == SEC_PROC) {
@@ -1251,12 +1494,73 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
         } else {
             right_part[0] = '\0';
         }
-        int w_left = term_display_width(left_part);
-        int w_right = term_display_width(right_part);
-        int rem = width - w_left - w_right;
-        if (rem < 1) rem = 1;
-        snprintf(buf, maxlen, "\x1b[48;5;236;1;37m%s%*s%s\x1b[0m", left_part, rem, "", right_part);
     }
+
+    if (idx == SEC_PROC && g_proc_summary.valid) {
+        const char *short_left = "  🔶 PROC";
+        int w_right = term_display_width(right_part);
+        int w_full_left = term_display_width(left_part);
+        int w_short_left = term_display_width(short_left);
+
+        char cand_pct[512], cand_nopct[512], cand_compact[512];
+        format_proc_summary_center(cand_pct, sizeof(cand_pct), true, "   |   ", fg_restore);
+        format_proc_summary_center(cand_nopct, sizeof(cand_nopct), false, "   |   ", fg_restore);
+        format_proc_summary_center(cand_compact, sizeof(cand_compact), false, " | ", fg_restore);
+
+        int w_pct = term_display_width(cand_pct);
+        int w_nopct = term_display_width(cand_nopct);
+        int w_compact = term_display_width(cand_compact);
+
+        bool use_center = false;
+        if (w_full_left + 1 + w_pct + 1 + w_right <= width) {
+            // Tier 0: Full title + centered stats with '%'
+            snprintf(center_part, sizeof(center_part), "%s", cand_pct);
+            use_center = true;
+        } else if (w_short_left + 1 + w_pct + 1 + w_right <= width) {
+            // Tier 1: Drop ' :: Processes Monitor' first, keep '%'
+            snprintf(left_part, sizeof(left_part), "%s", short_left);
+            snprintf(center_part, sizeof(center_part), "%s", cand_pct);
+            use_center = true;
+        } else if (w_short_left + 1 + w_nopct + 1 + w_right <= width) {
+            // Tier 2: Drop ' :: Processes Monitor' AND '%'
+            snprintf(left_part, sizeof(left_part), "%s", short_left);
+            snprintf(center_part, sizeof(center_part), "%s", cand_nopct);
+            use_center = true;
+        } else if (w_short_left + 1 + w_compact + 1 + w_right <= width) {
+            // Tier 3: Ultra-narrow dual pane: also tighten '   |   ' -> ' | '
+            snprintf(left_part, sizeof(left_part), "%s", short_left);
+            snprintf(center_part, sizeof(center_part), "%s", cand_compact);
+            use_center = true;
+        } else {
+            // Narrow fallback: omit subtitle if needed to preserve Search/Kill hints
+            if (w_full_left + 1 + w_right > width) {
+                snprintf(left_part, sizeof(left_part), "%s", short_left);
+            }
+        }
+
+        if (use_center) {
+            int w_left = term_display_width(left_part);
+            int w_center = term_display_width(center_part);
+            int center_pos = (width - w_center) / 2;
+            if (center_pos < w_left + 1) center_pos = w_left + 1;
+            if (center_pos + w_center + 1 > width - w_right) {
+                center_pos = width - w_right - w_center - 1;
+            }
+            int gap_left = center_pos - w_left;
+            int gap_right = width - center_pos - w_center - w_right;
+            if (gap_left < 1) gap_left = 1;
+            if (gap_right < 1) gap_right = 1;
+            snprintf(buf, maxlen, "%s%s%*s%s%*s%s\x1b[0m",
+                     base_seq, left_part, gap_left, "", center_part, gap_right, "", right_part);
+            return;
+        }
+    }
+
+    int w_left = term_display_width(left_part);
+    int w_right = term_display_width(right_part);
+    int rem = width - w_left - w_right;
+    if (rem < 1) rem = 1;
+    snprintf(buf, maxlen, "%s%s%*s%s\x1b[0m", base_seq, left_part, rem, "", right_part);
 }
 
 static void format_modal_row_clr(char *out, size_t out_len, const char *content, int box_w, const char *bdr_clr) {
@@ -1437,30 +1741,7 @@ static uint64_t read_pid_gpu_time_ns(pid_t target_pid, char *api_out, size_t api
                         CFStringGetCString((CFStringRef)creatorRef, cbuf, sizeof(cbuf), kCFStringEncodingUTF8);
                         int cpid = 0;
                         if (sscanf(cbuf, "pid %d,", &cpid) == 1 && cpid == (int)target_pid) {
-                            CFTypeRef usageRef = IORegistryEntryCreateCFProperty(child, CFSTR("AppUsage"), kCFAllocatorDefault, 0);
-                            if (usageRef && CFGetTypeID(usageRef) == CFArrayGetTypeID()) {
-                                CFArrayRef arr = (CFArrayRef)usageRef;
-                                CFIndex cnt = CFArrayGetCount(arr);
-                                for (CFIndex i = 0; i < cnt; i++) {
-                                    CFTypeRef elem = CFArrayGetValueAtIndex(arr, i);
-                                    if (elem && CFGetTypeID(elem) == CFDictionaryGetTypeID()) {
-                                        CFDictionaryRef d = (CFDictionaryRef)elem;
-                                        CFNumberRef gpuTime = (CFNumberRef)CFDictionaryGetValue(d, CFSTR("accumulatedGPUTime"));
-                                        if (gpuTime) {
-                                            int64_t val = 0;
-                                            CFNumberGetValue(gpuTime, kCFNumberSInt64Type, &val);
-                                            if (val > 0) sum_ns += (uint64_t)val;
-                                        }
-                                        if (api_out && api_len > 0 && api_out[0] == '\0') {
-                                            CFStringRef apiStr = (CFStringRef)CFDictionaryGetValue(d, CFSTR("API"));
-                                            if (apiStr && CFGetTypeID(apiStr) == CFStringGetTypeID()) {
-                                                CFStringGetCString(apiStr, api_out, (CFIndex)api_len, kCFStringEncodingUTF8);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if (usageRef) CFRelease(usageRef);
+                            sum_ns += sum_agx_client_gpu_time(child, api_out, api_len);
                         }
                     }
                     if (creatorRef) CFRelease(creatorRef);
@@ -1664,8 +1945,8 @@ static void refresh_proc_detail_live(uint64_t total_ram, bool refresh_ps) {
         st->mem_rss = ti.pti_resident_size;
         st->mem_vsz = ti.pti_virtual_size;
         st->mem_pct = total_ram > 0 ? ((double)ti.pti_resident_size / (double)total_ram) * 100.0 : 0.0;
-        st->cpu_user_ns = ti.pti_total_user;
-        st->cpu_sys_ns = ti.pti_total_system;
+        st->cpu_user_ns = (ti.pti_total_user * tb.numer) / tb.denom;
+        st->cpu_sys_ns = (ti.pti_total_system * tb.numer) / tb.denom;
         st->threads = ti.pti_threadnum;
         st->csw = ti.pti_csw;
         st->faults = ti.pti_faults;
@@ -1673,7 +1954,7 @@ static void refresh_proc_detail_live(uint64_t total_ram, bool refresh_ps) {
         st->syscalls_mach = ti.pti_syscalls_mach;
         st->syscalls_unix = ti.pti_syscalls_unix;
 
-        uint64_t tot_cpu_ns = ti.pti_total_user + ti.pti_total_system;
+        uint64_t tot_cpu_ns = st->cpu_user_ns + st->cpu_sys_ns;
         char api_tmp[32] = {0};
         uint64_t tot_gpu_ns = read_pid_gpu_time_ns(st->pid, api_tmp, sizeof(api_tmp));
         if (api_tmp[0] != '\0') {

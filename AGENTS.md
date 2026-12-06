@@ -96,7 +96,7 @@ When modifying this codebase, **always adhere to the following strict convention
    - Total width: `left_w + 3 + right_w == cols`.
 2. Every line in the left and right buffers **must be passed through `pad_line_to_width`** (which safely clamps and pads to the exact column width).
 3. Any character string formatting and slicing (`pad_line_to_width`, `get_slice_dimmed`, `append_detail_wrapped`) MUST use `utf8_char_step` / `term_display_width` (`wcwidth` after UTF-8 `LC_CTYPE` locale setup, plus `U+FE0F` emoji presentation detection) rather than `strlen` or byte heuristics, ensuring wide emojis (`❎`, `⏏️`, `🅰️`, `ℹ️`), Braille (`⣿`), bullets (`●`), and arrows (`▲`/`▼`) never shift panel borders or wrap lines.
-4. Omit `[ACTIVE]` text badges and trailing `◀` markers from section headers; active styling (`\x1b[48;5;250;38;5;236;1m` with leading `▶`) indicates focus cleanly across terminal themes.
+4. Omit `[ACTIVE]` text badges, leading `▶` markers, and trailing `◀` markers from section headers; active styling (`\x1b[48;5;250;38;5;236;1m`) indicates focus cleanly across terminal themes.
 5. Draw right-edge scrollbars using `\x1b[38;5;248m▐\x1b[0m` in `PROC`, `NET_PROC`, `BLUETOOTH`, Process Inspector, and overflowing `Info` screens.
 
 ### B. Table Column Alignment & Sorting Carets
