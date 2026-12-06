@@ -125,7 +125,7 @@ static bool g_show_statusline = true;
 static bool g_zoomed = false;
 static SectionIndex g_zoom_section = SEC_PROC;
 
-// Escape Menu & Config Persistence (~/.config/xnutop/xnutop.toml)
+// Escape Menu & Config Persistence (~/.config/xnutop/xnutop.conf)
 static bool g_menu_active = false;
 static int  g_menu_selected = 0; // 0 = Persist Settings, 1 = Quit
 static bool g_persist_settings = false;
@@ -1709,7 +1709,7 @@ static int build_kill_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
 }
 
 // ---------------------------------------------------------------------------
-// Config Persistence (~/.config/xnutop/xnutop.toml) & Escape Menu Modal
+// Config Persistence (~/.config/xnutop/xnutop.conf) & Escape Menu Modal
 // ---------------------------------------------------------------------------
 static NSString *get_xnutop_config_dir(void) {
     NSString *home = NSHomeDirectory();
@@ -1720,7 +1720,7 @@ static NSString *get_xnutop_config_dir(void) {
 static NSString *get_xnutop_config_path(void) {
     NSString *dir = get_xnutop_config_dir();
     if (!dir) return nil;
-    return [dir stringByAppendingPathComponent:@"xnutop.toml"];
+    return [dir stringByAppendingPathComponent:@"xnutop.conf"];
 }
 
 static void save_xnutop_config(void) {

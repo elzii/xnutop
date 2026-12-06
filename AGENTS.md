@@ -131,7 +131,7 @@ When modifying this codebase, **always adhere to the following strict convention
 | `<` / `>` | Info | Switch Info page (`< 1/2 >` ⇋ `< 2/2 >`); `←` / `→` also supported in Info mode |
 | `t` / `T` | Net Proc | Toggle session bandwidth totals vs lifetime interface totals |
 | `?` | Global | Toggle centered Help overlay modal (dimmed background) |
-| `Esc` | Global / Modals | Open `XNUTOP` Escape Menu (`Persist Settings` ~/.config/xnutop/xnutop.toml + `Quit`), or close active modal/Info/Search |
+| `Esc` | Global / Modals | Open `XNUTOP` Escape Menu (`Persist Settings` ~/.config/xnutop/xnutop.conf + `Quit`), or close active modal/Info/Search |
 | `q` / `Ctrl+C` | Global | Clean exit, restoring terminal raw mode and cursor visibility |
 | **Mouse Click / Wheel** | Global | Click headers to focus, column headers to sort, interface badge to cycle; scroll wheel scrolls `PROC`, `NET_PROC`, `BLUETOOTH`, Process Inspector, and `Info` |
 
