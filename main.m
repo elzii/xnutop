@@ -848,16 +848,19 @@ typedef struct {
 typedef struct {
     int user_procs;
     double user_cpu_pct;
+    double user_cpu_raw;
     double user_mem_pct;
     double user_gpu_pct;
     int sys_procs;
     double sys_cpu_pct;
+    double sys_cpu_raw;
     double sys_mem_pct;
     double sys_gpu_pct;
     bool valid;
 } ProcSummaryStats;
 
 static ProcSummaryStats g_proc_summary = {0};
+static bool g_proc_cpu_per_core = true;
 
 static ProcessEntry *g_prev_procs = NULL;
 static int g_prev_proc_count = 0;
@@ -1244,11 +1247,13 @@ static void collect_processes(uint64_t total_ram) {
 
         if (curr[i].is_user) {
             summary.user_procs++;
+            summary.user_cpu_raw += curr[i].cpu_pct;
             summary.user_cpu_pct += curr[i].cpu_pct / (double)ncpu;
             summary.user_mem_pct += curr[i].mem_pct;
             summary.user_gpu_pct += gpu_pct;
         } else {
             summary.sys_procs++;
+            summary.sys_cpu_raw += curr[i].cpu_pct;
             summary.sys_cpu_pct += curr[i].cpu_pct / (double)ncpu;
             summary.sys_mem_pct += curr[i].mem_pct;
             summary.sys_gpu_pct += gpu_pct;
@@ -1432,13 +1437,16 @@ static void append_bar(char *buf, size_t maxlen, double pct, int width, int tren
 }
 
 static void format_proc_summary_center(char *out, size_t maxlen, bool show_pct, const char *sep, const char *fg_restore) {
-    int u_cpu = (int)llround(g_proc_summary.user_cpu_pct);
+    int u_cpu = (int)llround(g_proc_cpu_per_core ? g_proc_summary.user_cpu_pct : g_proc_summary.user_cpu_raw);
     int u_mem = (int)llround(g_proc_summary.user_mem_pct);
     int u_gpu = (int)llround(g_proc_summary.user_gpu_pct);
-    int s_cpu = (int)llround(g_proc_summary.sys_cpu_pct);
+    int s_cpu = (int)llround(g_proc_cpu_per_core ? g_proc_summary.sys_cpu_pct : g_proc_summary.sys_cpu_raw);
     int s_mem = (int)llround(g_proc_summary.sys_mem_pct);
     int s_gpu = (int)llround(g_proc_summary.sys_gpu_pct);
     const char *pct = show_pct ? "%" : "";
+
+    char sep_buf[64];
+    snprintf(sep_buf, sizeof(sep_buf), "%s\x1b[2m%s\x1b[22m%s", fg_restore, sep, fg_restore);
 
     if (g_proc_icons) {
         snprintf(out, maxlen,
@@ -1447,20 +1455,20 @@ static void format_proc_summary_center(char *out, size_t maxlen, bool show_pct, 
                  fg_restore, u_cpu, pct,
                  fg_restore, u_mem, pct,
                  fg_restore, u_gpu, pct,
-                 sep,
+                 sep_buf,
                  fg_restore, g_proc_summary.sys_procs,
                  fg_restore, s_cpu, pct,
                  fg_restore, s_mem, pct,
                  fg_restore, s_gpu, pct);
     } else {
-        // Default: color numbers and % directly (User = 220/126/49/39, System = dimmed 136/90/36/31 without SGR 2m fade)
+        // Default: color numbers and % directly (User = 220/126/49/39, System = dimmed 136/90/36/31)
         snprintf(out, maxlen,
-                 "👤 \x1b[38;5;220m%d \x1b[38;5;126m%d%s \x1b[38;5;49m%d%s \x1b[38;5;39m%d%s%s%s🤖 \x1b[38;5;136m%d \x1b[38;5;90m%d%s \x1b[38;5;36m%d%s \x1b[38;5;31m%d%s%s",
+                 "👤 \x1b[38;5;220m%d \x1b[38;5;126m%d%s \x1b[38;5;49m%d%s \x1b[38;5;39m%d%s%s🤖 \x1b[38;5;136m%d \x1b[38;5;90m%d%s \x1b[38;5;36m%d%s \x1b[38;5;31m%d%s%s",
                  g_proc_summary.user_procs,
                  u_cpu, pct,
                  u_mem, pct,
                  u_gpu, pct,
-                 fg_restore, sep,
+                 sep_buf,
                  g_proc_summary.sys_procs,
                  s_cpu, pct,
                  s_mem, pct,
@@ -1478,6 +1486,7 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
     char left_part[256];
     char center_part[512] = {0};
     char right_part[512];
+    const char *cpu_mode_tag = g_proc_cpu_per_core ? "PER CORE" : "TOTAL";
 
     if (active) {
         snprintf(left_part, sizeof(left_part), "  %s", title);
@@ -1490,7 +1499,7 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
                          g_search_query,
                          g_proc_search_mode ? "_" : "");
             } else {
-                snprintf(right_part, sizeof(right_part), "[/] Search  [k] Kill ");
+                snprintf(right_part, sizeof(right_part), "[c] %s  [/] Search  [k] Kill ", cpu_mode_tag);
             }
         } else {
             right_part[0] = '\0';
@@ -1506,7 +1515,7 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
                          g_search_query,
                          g_proc_search_mode ? "_" : "");
             } else {
-                snprintf(right_part, sizeof(right_part), "\x1b[2m[/] Search  [k] Kill\x1b[22m ");
+                snprintf(right_part, sizeof(right_part), "\x1b[2m[c] %s  [/] Search  [k] Kill\x1b[22m ", cpu_mode_tag);
             }
         } else {
             right_part[0] = '\0';
@@ -1527,6 +1536,12 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
         int w_pct = term_display_width(cand_pct);
         int w_nopct = term_display_width(cand_nopct);
         int w_compact = term_display_width(cand_compact);
+
+        // If full [c] mode + Search/Kill crowds out full title, drop the [c] tag before shrinking stats
+        if (w_full_left + 1 + w_pct + 1 + w_right > width && !g_proc_search_mode && g_search_query[0] == '\0') {
+            snprintf(right_part, sizeof(right_part), active ? "[/] Search  [k] Kill " : "\x1b[2m[/] Search  [k] Kill\x1b[22m ");
+            w_right = term_display_width(right_part);
+        }
 
         bool use_center = false;
         if (w_full_left + 1 + w_pct + 1 + w_right <= width) {
@@ -1621,7 +1636,7 @@ static int build_help_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[↑ / ↓ / Wheel]\033[0m    Select & scroll table rows (PROC / NET / BT)", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[/] / [k]\033[0m          Search processes (PROC) / Kill -9 selected PID", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[s] / [r]\033[0m          Cycle sort column / Reverse sort direction (▲ / ▼)", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[c / m / p / n]\033[0m    Quick sort: CPU/Conn (c), Mem (m), PID/Type (p), Name", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[c / m / p / n]\033[0m    CPU Per-Core/Total (c in PROC) | Quick sort (C/m/p/n)", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Enter] / [z]\033[0m      Inspect item (PROC/NET/BT) / Zoom pane fullscreen", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[t] / [L] / [i]\033[0m    Net Totals / Toggle Status Bar / System Info", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
@@ -3370,6 +3385,7 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
     }
 
     bool search_match_active = (g_search_query[0] != '\0');
+    int ncpu = get_logical_cpu_count();
     for (int i = 0; i < proc_avail; i++) {
         int idx = g_proc_scroll + i;
         char line[LINE_BUFFER_LEN];
@@ -3386,11 +3402,12 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
                 row_suffix = "\033[0m";
             }
 
+            double disp_cpu = g_proc_cpu_per_core ? (pe.cpu_pct / (double)ncpu) : pe.cpu_pct;
             snprintf(line, sizeof(line), "  %s%-*d %-*.*s %6.1f%% %6.1f%% %*s%s",
                      row_prefix,
                      pid_col_w, pe.pid,
                      name_col_w, name_col_w, pe.name,
-                     pe.cpu_pct, pe.mem_pct,
+                     disp_cpu, pe.mem_pct,
                      bytes_col_w, [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String],
                      row_suffix);
         } else {
@@ -4895,7 +4912,13 @@ int main(int argc, char **argv) {
                             } else if (g_current_section == SEC_BT_DEVICES) {
                                 bluetooth_toggle_sort_dir();
                             }
-                        } else if (ch == 'c' || ch == 'C') { // Sort by CPU% (proc) or CONN (net)
+                        } else if (ch == 'c') { // Toggle CPU TOTAL vs PER CORE in PROC, or Sort CONN in NET
+                            if (g_current_section == SEC_PROC) {
+                                g_proc_cpu_per_core = !g_proc_cpu_per_core;
+                            } else if (g_current_section == SEC_NET_PROC) {
+                                netmon_set_sort(NET_SORT_CONNS);
+                            }
+                        } else if (ch == 'C') { // Sort by CPU% (proc) or CONN (net)
                             if (g_current_section == SEC_PROC) {
                                 if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
                                 else { g_proc_sort_col = 0; g_proc_sort_asc = 0; }

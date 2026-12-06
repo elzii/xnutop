@@ -121,7 +121,8 @@ When modifying this codebase, **always adhere to the following strict convention
 | `↑` / `↓` (Up/Down) | Active List | Navigate / scroll selected row in the currently focused list (`PROC`, `NET_PROC`, or `BLUETOOTH`) |
 | `s` / `S` | Active Table | Cycle sort column in active table |
 | `r` / `R` | Active Table | Reverse sorting direction (`▼` Descending ⇋ `▲` Ascending) |
-| `c` / `m` / `p` / `n` | Active Table | Direct jump sort: `c` (CPU/Conn), `m` (Mem), `p` (PID/Type), `n` (Name) |
+| `c` | Proc / Net Proc | Toggle CPU `PER CORE` vs `TOTAL` percentages in `PROC`; sort `CONN` in `NET_PROC` |
+| `C` / `m` / `p` / `n` | Active Table | Direct jump sort: `C` (CPU%), `m` (Mem), `p` (PID/Type), `n` (Name) |
 | `Enter` | Proc / Net / BT | Open Inspector modal: Process Inspector (`PROC`), Network Inspector (`NET`), or Bluetooth Inspector (`BLUETOOTH`) |
 | `z` / `Z` | Proc / Net / BT | Toggle tmux-style fullscreen zoom for active table; displays red `🔍 ZOOMED :: <SECTION>` on right of status bar |
 | `/` | Proc | Enter incremental process search mode (query & matches highlighted in red) |
