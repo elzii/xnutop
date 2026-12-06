@@ -57,7 +57,7 @@
 ## 2. Source Tree Layout
 
 - **`main.m`**:
-  - Application entry point, CLI flags (`--interval`, `--graph-cpu`, `--once`, `--help`), terminal compositor, event loop (`poll()`), signal handling (`SIGWINCH`, `SIGINT`).
+  - Application entry point, CLI flags (`--interval`, `--graph-cpu`, `--proc-icons`, `--once`, `--help`), terminal compositor, event loop (`poll()`), signal handling (`SIGWINCH`, `SIGINT`).
   - System metrics collectors: Disks via `statfs`, Memory via `host_statistics64`, CPU/GPU via `host_processor_info` and IOKit SMC/AGX.
   - Process monitor: `libproc` process traversal (`proc_listpids`, `proc_pidinfo`), delta CPU calculation, per-PID CPU/GPU/MEM ring-buffer history (`ProcHistSlot`), incremental search (`/`), `SIGKILL` confirmation modal (`k`), and **Process Inspector** modal (`<Enter>`) with spawn lineage, `KERN_PROCARGS2`/`procargs` argument extraction, `ps` snapshot, and 0.5s live Braille/bar telemetry.
   - Side-by-side dual-pane dashboard compositor (`left_w + 3 + right_w == cols`), dimmed-background modal overlay renderer, and 3-column `xnu_info` screen renderer (`render_info_screen`).

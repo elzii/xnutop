@@ -102,6 +102,7 @@ static volatile sig_atomic_t g_need_render = 0;
 static double g_interval = 2.0;
 static bool g_show_hint = false;
 static bool g_show_cpu_graph = false;
+static bool g_proc_icons = false;
 static bool g_once = false;
 
 static bool g_show_info = false;
@@ -1439,17 +1440,33 @@ static void format_proc_summary_center(char *out, size_t maxlen, bool show_pct, 
     int s_gpu = (int)llround(g_proc_summary.sys_gpu_pct);
     const char *pct = show_pct ? "%" : "";
 
-    snprintf(out, maxlen,
-             "👤 \x1b[38;5;220m⊟%s%d \x1b[38;5;126m▣%s%d%s \x1b[38;5;49m⊞%s%d%s \x1b[38;5;39m▨%s%d%s%s🤖 \x1b[38;5;220m▤%s%d \x1b[38;5;126m▣%s%d%s \x1b[38;5;49m⊞%s%d%s \x1b[38;5;39m▨%s%d%s",
-             fg_restore, g_proc_summary.user_procs,
-             fg_restore, u_cpu, pct,
-             fg_restore, u_mem, pct,
-             fg_restore, u_gpu, pct,
-             sep,
-             fg_restore, g_proc_summary.sys_procs,
-             fg_restore, s_cpu, pct,
-             fg_restore, s_mem, pct,
-             fg_restore, s_gpu, pct);
+    if (g_proc_icons) {
+        snprintf(out, maxlen,
+                 "👤 \x1b[38;5;220m⊟%s%d \x1b[38;5;126m▣%s%d%s \x1b[38;5;49m⊞%s%d%s \x1b[38;5;39m▨%s%d%s%s🤖 \x1b[38;5;220m▤%s%d \x1b[38;5;126m▣%s%d%s \x1b[38;5;49m⊞%s%d%s \x1b[38;5;39m▨%s%d%s",
+                 fg_restore, g_proc_summary.user_procs,
+                 fg_restore, u_cpu, pct,
+                 fg_restore, u_mem, pct,
+                 fg_restore, u_gpu, pct,
+                 sep,
+                 fg_restore, g_proc_summary.sys_procs,
+                 fg_restore, s_cpu, pct,
+                 fg_restore, s_mem, pct,
+                 fg_restore, s_gpu, pct);
+    } else {
+        // Default: color numbers and % directly (User = 220/126/49/39, System = dimmed 136/90/36/31 without SGR 2m fade)
+        snprintf(out, maxlen,
+                 "👤 \x1b[38;5;220m%d \x1b[38;5;126m%d%s \x1b[38;5;49m%d%s \x1b[38;5;39m%d%s%s%s🤖 \x1b[38;5;136m%d \x1b[38;5;90m%d%s \x1b[38;5;36m%d%s \x1b[38;5;31m%d%s%s",
+                 g_proc_summary.user_procs,
+                 u_cpu, pct,
+                 u_mem, pct,
+                 u_gpu, pct,
+                 fg_restore, sep,
+                 g_proc_summary.sys_procs,
+                 s_cpu, pct,
+                 s_mem, pct,
+                 s_gpu, pct,
+                 fg_restore);
+    }
 }
 
 static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex idx, int width) {
@@ -4278,6 +4295,7 @@ static void print_usage(const char *prog) {
         "OPTIONS:\n"
         "    --interval, -i SECONDS Refresh rate in seconds (default: 2.0)\n"
         "    --graph-cpu            Show CPU Activity Graph section (hidden by default)\n"
+        "    --proc-icons           Show square Unicode icons in PROC header summary\n"
         "    --once, -1             Run one update cycle and exit\n"
         "    --hint                 Show memory & keybindings guide\n"
         "    --help, -h             Show this help message and exit\n"
@@ -4312,6 +4330,8 @@ static int parse_args(int argc, char **argv) {
             g_show_hint = true;
         } else if (strcmp(a, "--graph-cpu") == 0) {
             g_show_cpu_graph = true;
+        } else if (strcmp(a, "--proc-icons") == 0) {
+            g_proc_icons = true;
         } else if (strcmp(a, "--interval") == 0 || strcmp(a, "-i") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: %s requires a value\n", a);
