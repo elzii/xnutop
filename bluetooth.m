@@ -138,6 +138,61 @@ static void populate_bt_device_meta(BtDeviceRecord *rec, IOBluetoothDevice *dev)
     }
 }
 
+static void populate_bt_device_battery(BtDeviceRecord *rec, IOBluetoothDevice *dev) {
+    if (!rec || !dev) return;
+    if (![dev isConnected]) {
+        rec->battery_left = -1;
+        rec->battery_right = -1;
+        rec->battery_case = -1;
+        return;
+    }
+
+    typedef uint8_t (*U8MsgSend)(id, SEL);
+    typedef NSInteger (*IntMsgSend)(id, SEL);
+
+    struct { const char *sel; int *dst; } u8_fields[] = {
+        { "batteryPercentLeft",  &rec->battery_left },
+        { "batteryPercentRight", &rec->battery_right },
+        { "batteryPercentCase",  &rec->battery_case },
+    };
+    for (size_t i = 0; i < sizeof(u8_fields) / sizeof(u8_fields[0]); i++) {
+        SEL s = NSSelectorFromString([NSString stringWithUTF8String:u8_fields[i].sel]);
+        if ([dev respondsToSelector:s]) {
+            int val = (int)((U8MsgSend)objc_msgSend)(dev, s);
+            if (val > 0 && val <= 100) *u8_fields[i].dst = val;
+        }
+    }
+
+    const char *single_sels[] = { "batteryPercentSingle", "batteryPercentCombined" };
+    for (size_t i = 0; i < sizeof(single_sels) / sizeof(single_sels[0]); i++) {
+        SEL s = NSSelectorFromString([NSString stringWithUTF8String:single_sels[i]]);
+        if ([dev respondsToSelector:s]) {
+            int val = (int)((U8MsgSend)objc_msgSend)(dev, s);
+            if (val > 0 && val <= 100) {
+                rec->battery_percent = val;
+                return;
+            }
+        }
+    }
+
+    SEL hs = NSSelectorFromString(@"headsetBattery");
+    if ([dev respondsToSelector:hs]) {
+        NSInteger val = ((IntMsgSend)objc_msgSend)(dev, hs);
+        if (val > 0 && val <= 100) {
+            rec->battery_percent = (int)val;
+            return;
+        }
+    }
+
+    if (rec->battery_left >= 0 || rec->battery_right >= 0) {
+        if (rec->battery_left >= 0 && rec->battery_right >= 0) {
+            rec->battery_percent = (rec->battery_left < rec->battery_right) ? rec->battery_left : rec->battery_right;
+        } else {
+            rec->battery_percent = (rec->battery_left >= 0) ? rec->battery_left : rec->battery_right;
+        }
+    }
+}
+
 static void poll_bt_hid_batteries(void) {
     io_iterator_t it = 0;
     CFMutableDictionaryRef match = IOServiceMatching("AppleDeviceManagementHIDEventService");
@@ -183,6 +238,9 @@ static BtDeviceRecord *find_or_create_device(const char *addr_str) {
     BtDeviceRecord *rec = &g_devices[g_device_count++];
     memset(rec, 0, sizeof(*rec));
     rec->battery_percent = -1;
+    rec->battery_left = -1;
+    rec->battery_right = -1;
+    rec->battery_case = -1;
     snprintf(rec->address, sizeof(rec->address), "%s", addr_str);
     return rec;
 }
@@ -212,6 +270,9 @@ static int compare_bt_devices(const void *a, const void *b) {
         case BT_SORT_ADDR:
             res = strcasecmp(da->address, db->address);
             break;
+        case BT_SORT_BATTERY:
+            res = da->battery_percent - db->battery_percent;
+            break;
         default:
             break;
     }
@@ -235,6 +296,7 @@ static int compare_bt_devices(const void *a, const void *b) {
             snprintf(rec->type, sizeof(rec->type), "%s", classify_device_type(device));
             rec->connected = [device isConnected];
             populate_bt_device_meta(rec, device);
+            populate_bt_device_battery(rec, device);
             int r = (int)[device RSSI];
             if (r != 0 && r != 127) record_bt_rssi(rec, r);
             rec->in_range = true;
@@ -251,12 +313,10 @@ static int compare_bt_devices(const void *a, const void *b) {
 }
 @end
 
-static void apply_cb_rssi_update(CBCentralManager *central, CBPeripheral *peripheral, NSString *advName, int rssiVal) {
-    if (rssiVal >= 0 || rssiVal < -127) return;
-
+static BtDeviceRecord *match_bt_device_locked(CBCentralManager *central, CBPeripheral *peripheral, NSString *advName) {
     char addrBuf[32] = {0};
     SEL sAddr = NSSelectorFromString(@"retrieveAddressForPeripheral:");
-    if (central && [central respondsToSelector:sAddr]) {
+    if (central && peripheral && [central respondsToSelector:sAddr]) {
         id addrObj = ((id (*)(id, SEL, id))objc_msgSend)(central, sAddr, peripheral);
         if ([addrObj isKindOfClass:[NSData class]] && [(NSData *)addrObj length] == 6) {
             const uint8_t *b = (const uint8_t *)[(NSData *)addrObj bytes];
@@ -269,25 +329,28 @@ static void apply_cb_rssi_update(CBCentralManager *central, CBPeripheral *periph
     const char *aName = (advName && [advName length] > 0) ? [advName UTF8String] : NULL;
     const char *matchName = pName ? pName : aName;
 
-    double now = get_now_sec();
-    pthread_mutex_lock(&g_bt_mutex);
-    BtDeviceRecord *target = NULL;
     if (addrBuf[0]) {
         for (int i = 0; i < g_device_count; i++) {
             if (strcasecmp(g_devices[i].address, addrBuf) == 0) {
-                target = &g_devices[i];
-                break;
+                return &g_devices[i];
             }
         }
     }
-    if (!target && matchName) {
+    if (matchName) {
         for (int i = 0; i < g_device_count; i++) {
             if (strcasecmp(g_devices[i].name, matchName) == 0) {
-                target = &g_devices[i];
-                break;
+                return &g_devices[i];
             }
         }
     }
+    return NULL;
+}
+
+static void apply_cb_rssi_update(CBCentralManager *central, CBPeripheral *peripheral, NSString *advName, int rssiVal) {
+    if (rssiVal >= 0 || rssiVal < -127) return;
+    double now = get_now_sec();
+    pthread_mutex_lock(&g_bt_mutex);
+    BtDeviceRecord *target = match_bt_device_locked(central, peripheral, advName);
     if (target) {
         record_bt_rssi(target, rssiVal);
         target->in_range = true;
@@ -296,7 +359,36 @@ static void apply_cb_rssi_update(CBCentralManager *central, CBPeripheral *periph
     pthread_mutex_unlock(&g_bt_mutex);
 }
 
+static void apply_cb_battery_update(CBCentralManager *central, CBPeripheral *peripheral, int batPct) {
+    if (batPct < 0 || batPct > 100) return;
+    pthread_mutex_lock(&g_bt_mutex);
+    BtDeviceRecord *target = match_bt_device_locked(central, peripheral, nil);
+    if (target) {
+        target->battery_percent = batPct;
+    }
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
 @implementation CbRssiMonitor
+- (void)pollBatteryForPeripheral:(CBPeripheral *)peripheral {
+    if (!peripheral || peripheral.state != CBPeripheralStateConnected) return;
+    CBUUID *batSvcUUID = [CBUUID UUIDWithString:@"180F"];
+    CBUUID *batChrUUID = [CBUUID UUIDWithString:@"2A19"];
+    for (CBService *svc in peripheral.services) {
+        if ([svc.UUID isEqual:batSvcUUID]) {
+            for (CBCharacteristic *chr in svc.characteristics) {
+                if ([chr.UUID isEqual:batChrUUID]) {
+                    [peripheral readValueForCharacteristic:chr];
+                    return;
+                }
+            }
+            [peripheral discoverCharacteristics:@[batChrUUID] forService:svc];
+            return;
+        }
+    }
+    [peripheral discoverServices:@[batSvcUUID]];
+}
+
 - (void)pollConnectedAndScan:(BOOL)shouldScan {
     if (!self.cm || self.cm.state != CBManagerStatePoweredOn) return;
     NSArray<CBUUID *> *uuids = @[
@@ -315,6 +407,7 @@ static void apply_cb_rssi_update(CBCentralManager *central, CBPeripheral *periph
         p.delegate = self;
         if (p.state == CBPeripheralStateConnected) {
             [p readRSSI];
+            [self pollBatteryForPeripheral:p];
         } else {
             [self.cm connectPeripheral:p options:nil];
         }
@@ -351,11 +444,43 @@ static void apply_cb_rssi_update(CBCentralManager *central, CBPeripheral *periph
     (void)central;
     peripheral.delegate = self;
     [peripheral readRSSI];
+    [self pollBatteryForPeripheral:peripheral];
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didReadRSSI:(NSNumber *)RSSI error:(NSError *)error {
     if (error || !RSSI) return;
     apply_cb_rssi_update(self.cm, peripheral, nil, [RSSI intValue]);
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
+    if (error) return;
+    CBUUID *batSvcUUID = [CBUUID UUIDWithString:@"180F"];
+    CBUUID *batChrUUID = [CBUUID UUIDWithString:@"2A19"];
+    for (CBService *svc in peripheral.services) {
+        if ([svc.UUID isEqual:batSvcUUID]) {
+            [peripheral discoverCharacteristics:@[batChrUUID] forService:svc];
+        }
+    }
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
+    if (error) return;
+    CBUUID *batChrUUID = [CBUUID UUIDWithString:@"2A19"];
+    for (CBCharacteristic *chr in service.characteristics) {
+        if ([chr.UUID isEqual:batChrUUID]) {
+            [peripheral readValueForCharacteristic:chr];
+        }
+    }
+}
+
+- (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic error:(NSError *)error {
+    if (error || !characteristic.value) return;
+    if ([characteristic.UUID isEqual:[CBUUID UUIDWithString:@"2A19"]] && [characteristic.value length] >= 1) {
+        uint8_t raw = ((const uint8_t *)[characteristic.value bytes])[0];
+        if (raw <= 100) {
+            apply_cb_battery_update(self.cm, peripheral, (int)raw);
+        }
+    }
 }
 
 - (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)peripheral
@@ -389,13 +514,17 @@ static void internal_poll_paired(void) {
             snprintf(rec->type, sizeof(rec->type), "%s", classify_device_type(dev));
             rec->connected = [dev isConnected];
             populate_bt_device_meta(rec, dev);
+            populate_bt_device_battery(rec, dev);
             int r = (int)[dev RSSI];
             if (r != 0 && r != 127) record_bt_rssi(rec, r);
             if (rec->connected) {
                 rec->in_range = true;
                 rec->last_seen = now;
-            } else if (now - rec->last_seen > 12.0) {
-                rec->in_range = false;
+            } else {
+                rec->battery_percent = -1;
+                if (now - rec->last_seen > 12.0) {
+                    rec->in_range = false;
+                }
             }
         }
 
@@ -667,34 +796,69 @@ static void bt_pad_to_width(char *line, size_t maxlen, int target_w) {
     }
 }
 
+static void bt_compute_col_widths(int width, int *out_name_w, int *out_type_w,
+                                  int *out_stat_w, int *out_bat_w, int *out_sig_w, int *out_addr_w) {
+    int type_w = 9;
+    int stat_w = 10;
+    int bat_w  = 5;
+    int sig_w  = 14;
+    int addr_w = 17;
+    int fixed  = 2 + 1 + type_w + 1 + stat_w + 1 + bat_w + 1 + sig_w + 1 + addr_w + 2;
+    int name_w = width - fixed;
+    if (name_w < 16) name_w = 16;
+    if (out_name_w) *out_name_w = name_w;
+    if (out_type_w) *out_type_w = type_w;
+    if (out_stat_w) *out_stat_w = stat_w;
+    if (out_bat_w)  *out_bat_w  = bat_w;
+    if (out_sig_w)  *out_sig_w  = sig_w;
+    if (out_addr_w) *out_addr_w = addr_w;
+}
+
+bool bluetooth_sort_col_at_x(int width, int px, BtSortColumn *out_col) {
+    if (!out_col || px < 2) return false;
+    int name_w, type_w, stat_w, bat_w, sig_w, addr_w;
+    bt_compute_col_widths(width, &name_w, &type_w, &stat_w, &bat_w, &sig_w, &addr_w);
+
+    int b_name_end = 2 + name_w;
+    int b_type_end = b_name_end + 1 + type_w;
+    int b_stat_end = b_type_end + 1 + stat_w;
+    int b_bat_end  = b_stat_end + 1 + bat_w;
+    int b_sig_end  = b_bat_end  + 1 + sig_w;
+    int b_addr_end = b_sig_end  + 1 + addr_w;
+
+    if (px <= b_name_end) { *out_col = BT_SORT_NAME; return true; }
+    if (px <= b_type_end) { *out_col = BT_SORT_TYPE; return true; }
+    if (px <= b_stat_end) { *out_col = BT_SORT_STATUS; return true; }
+    if (px <= b_bat_end)  { *out_col = BT_SORT_BATTERY; return true; }
+    if (px <= b_sig_end)  { *out_col = BT_SORT_RSSI; return true; }
+    if (px <= b_addr_end) { *out_col = BT_SORT_ADDR; return true; }
+    return false;
+}
+
 int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scroll_offset, bool is_active) {
     pthread_mutex_lock(&g_bt_mutex);
 
     int line_idx = 0;
     const char *ind = g_sort_descending ? "▼" : "▲";
 
-    // Column widths: Name(var) Type(10) Status(11) Signal(14) Address(17) + Scrollbar(2)
-    int type_w   = 10;
-    int stat_w   = 11;
-    int sig_w    = 14;
-    int addr_w   = 17;
-    int fixed    = 2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w + 2;
-    int name_w   = width - fixed;
-    if (name_w < 16) name_w = 16;
+    int name_w, type_w, stat_w, bat_w, sig_w, addr_w;
+    bt_compute_col_widths(width, &name_w, &type_w, &stat_w, &bat_w, &sig_w, &addr_w);
 
-    char h_name[512], h_type[128], h_stat[128], h_sig[128], h_addr[128];
+    char h_name[512], h_type[128], h_stat[128], h_bat[128], h_sig[128], h_addr[128];
     format_bt_col_hdr(h_name, sizeof(h_name), "DEVICE NAME", g_sort_by == BT_SORT_NAME, ind, name_w, false, is_active);
     format_bt_col_hdr(h_type, sizeof(h_type), "TYPE", g_sort_by == BT_SORT_TYPE, ind, type_w, false, is_active);
     format_bt_col_hdr(h_stat, sizeof(h_stat), "STATUS", g_sort_by == BT_SORT_STATUS, ind, stat_w, false, is_active);
-    format_bt_col_hdr(h_sig, sizeof(h_sig), "SIGNAL/RSSI", g_sort_by == BT_SORT_RSSI, ind, sig_w, false, is_active);
+    format_bt_col_hdr(h_bat,  sizeof(h_bat),  "BAT", g_sort_by == BT_SORT_BATTERY, ind, bat_w, false, is_active);
+    format_bt_col_hdr(h_sig,  sizeof(h_sig),  "SIGNAL/RSSI", g_sort_by == BT_SORT_RSSI, ind, sig_w, false, is_active);
     format_bt_col_hdr(h_addr, sizeof(h_addr), "ADDRESS", g_sort_by == BT_SORT_ADDR, ind, addr_w, false, is_active);
 
     // Header row
     snprintf(lines[line_idx++], 1024,
-             "  %-*s %-*s %-*s %-*s %-*s",
+             "  %-*s %-*s %-*s %-*s %-*s %-*s",
              name_w, h_name,
              type_w, h_type,
              stat_w, h_stat,
+             bat_w,  h_bat,
              sig_w,  h_sig,
              addr_w, h_addr);
 
@@ -783,15 +947,27 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                     snprintf(sig_str, sizeof(sig_str), "\033[38;5;240m░░░░  ---     %s", rst);
                 }
 
+                // Battery formatting (exact 5 display columns)
+                char bat_str[128];
+                if (d->battery_percent >= 0) {
+                    const char *bclr = (d->battery_percent >= 50) ? CLR_GREEN : (d->battery_percent >= 20 ? CLR_YELLOW : CLR_RED);
+                    char braw[16];
+                    snprintf(braw, sizeof(braw), "%d%%", d->battery_percent);
+                    snprintf(bat_str, sizeof(bat_str), "%s%-*s%s", bclr, bat_w, braw, rst);
+                } else {
+                    snprintf(bat_str, sizeof(bat_str), "\033[38;5;240m%-*s%s", bat_w, "---", rst);
+                }
+
                 // Device Name color
                 const char *name_clr = is_sel ? "\033[1;37m" : (d->connected ? "\033[1;37m" : (d->in_range ? "\033[38;5;255m" : "\033[38;5;246m"));
 
                 snprintf(lines[row_l], 1024,
-                         "  %s%s%s%s %s%-*s%s %s %s \033[38;5;244m%-*s\033[0m",
+                         "  %s%s%s%s %s%-*s%s %s %s %s \033[38;5;244m%-*s\033[0m",
                          bg,
                          name_clr, disp_name, rst,
                          color_for_type(d->type), type_w, d->type, rst,
                          stat_str,
+                         bat_str,
                          sig_str,
                          addr_w, d->address);
             } else {

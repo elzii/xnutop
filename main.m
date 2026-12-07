@@ -3287,6 +3287,9 @@ static int build_bt_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, int
     BtDeviceRecord dev;
     memset(&dev, 0, sizeof(dev));
     dev.battery_percent = -1;
+    dev.battery_left = -1;
+    dev.battery_right = -1;
+    dev.battery_case = -1;
     if (!bluetooth_get_device_by_addr(g_bt_detail_addr, &dev)) {
         snprintf(dev.address, sizeof(dev.address), "%s", g_bt_detail_addr);
         snprintf(dev.name, sizeof(dev.name), "%s", g_bt_detail_addr);
@@ -3307,8 +3310,19 @@ static int build_bt_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, int
                            : (dev.in_range ? "\033[1;33mNEARBY\033[0m" : "\033[38;5;245mPAIRED\033[0m");
     snprintf(body[bcnt++], LINE_BUFFER_LEN,
              "  \033[1;36m🌀 DEVICE OVERVIEW\033[0m");
-    char bat_str[64] = "\033[38;5;244mN/A\033[0m";
-    if (dev.battery_percent >= 0) {
+    char bat_str[128] = "\033[38;5;244mN/A\033[0m";
+    if (dev.battery_left >= 0 || dev.battery_right >= 0 || dev.battery_case >= 0) {
+        int boff = 0;
+        if (dev.battery_left >= 0) {
+            boff += snprintf(bat_str + boff, sizeof(bat_str) - (size_t)boff, "L:%d%% ", dev.battery_left);
+        }
+        if (dev.battery_right >= 0 && boff < (int)sizeof(bat_str) - 1) {
+            boff += snprintf(bat_str + boff, sizeof(bat_str) - (size_t)boff, "R:%d%% ", dev.battery_right);
+        }
+        if (dev.battery_case >= 0 && boff < (int)sizeof(bat_str) - 1) {
+            snprintf(bat_str + boff, sizeof(bat_str) - (size_t)boff, "Case:%d%%", dev.battery_case);
+        }
+    } else if (dev.battery_percent >= 0) {
         const char *bclr = (dev.battery_percent >= 50) ? "\033[1;32m" : (dev.battery_percent >= 20 ? "\033[1;33m" : "\033[1;31m");
         snprintf(bat_str, sizeof(bat_str), "%s%d%%\033[0m", bclr, dev.battery_percent);
     }
@@ -3337,9 +3351,12 @@ static int build_bt_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, int
                  "  \033[1;36m📶 SIGNAL STRENGTH (RSSI)\033[0m  %s%d dBm\033[0m [%s]   \033[38;5;244mMin: %d dBm  Max: %d dBm  (%d samples)\033[0m",
                  sig_clr, dev.rssi, qual, dev.rssi_min, dev.rssi_max, dev.rssi_hist_count);
     } else {
+        const char *reason = dev.connected
+                           ? "Classic HID ACL — RSSI restricted by macOS"
+                           : "Out of active inquiry range";
         snprintf(body[bcnt++], LINE_BUFFER_LEN,
-                 "  \033[1;36m📶 SIGNAL STRENGTH (RSSI)\033[0m  [%s]   \033[38;5;244m(Device out of active RSSI inquiry range)\033[0m",
-                 qual);
+                 "  \033[1;36m📶 SIGNAL STRENGTH (RSSI)\033[0m  [%s]   \033[38;5;244m(%s)\033[0m",
+                 qual, reason);
     }
 
     int g_cols = inner_w - 18;
@@ -5347,6 +5364,11 @@ int main(int argc, char **argv) {
                                 bluetooth_set_sort(BT_SORT_ADDR);
                                 save_xnutop_config_if_persisted();
                             }
+                        } else if (ch == 'b' || ch == 'B') { // Sort by BATTERY (bt)
+                            if (g_current_section == SEC_BT_DEVICES) {
+                                bluetooth_set_sort(BT_SORT_BATTERY);
+                                save_xnutop_config_if_persisted();
+                            }
                         } else if (ch == 'l' || ch == 'L') { // Toggle bottom statusline
                             g_show_statusline = !g_show_statusline;
                             g_need_render = 1;
@@ -5521,10 +5543,18 @@ int main(int argc, char **argv) {
                                                             netmon_select_index(g_net_proc_scroll + row_idx);
                                                         }
                                                     } else if (g_zoom_section == SEC_BT_DEVICES) {
-                                                        int row_idx = py - 4;
-                                                        if (row_idx >= 0) {
-                                                            g_bt_follow_sel = true;
-                                                            bluetooth_select_index(g_bt_scroll + row_idx);
+                                                        if (py == 2) {
+                                                            BtSortColumn click_col;
+                                                            if (bluetooth_sort_col_at_x(cols, px, &click_col)) {
+                                                                bluetooth_set_sort(click_col);
+                                                                save_xnutop_config_if_persisted();
+                                                            }
+                                                        } else {
+                                                            int row_idx = py - 4;
+                                                            if (row_idx >= 0) {
+                                                                g_bt_follow_sel = true;
+                                                                bluetooth_select_index(g_bt_scroll + row_idx);
+                                                            }
                                                         }
                                                     }
                                                 } else if (cols >= 120 && px > cur_left_w + 1) {
@@ -5652,27 +5682,11 @@ int main(int argc, char **argv) {
                                                         g_current_section = SEC_BT_DEVICES;
                                                         int bt_hdr_row = g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 2;
                                                         if (py == bt_hdr_row) {
-                                                            int type_w = 10, stat_w = 11, sig_w = 14, addr_w = 17;
-                                                            int name_w = cur_left_w - (2 + 1 + type_w + 1 + stat_w + 1 + sig_w + 1 + addr_w + 2);
-                                                            if (name_w < 16) name_w = 16;
-                                                            int b_name_end = 2 + name_w;
-                                                            int b_type_end = b_name_end + 1 + type_w;
-                                                            int b_stat_end = b_type_end + 1 + stat_w;
-                                                            int b_sig_end  = b_stat_end + 1 + sig_w;
-                                                            int b_addr_end = b_sig_end + 1 + addr_w;
-
-                                                            if (px >= 2 && px <= b_name_end) {
-                                                                bluetooth_set_sort(BT_SORT_NAME);
-                                                            } else if (px > b_name_end && px <= b_type_end) {
-                                                                bluetooth_set_sort(BT_SORT_TYPE);
-                                                            } else if (px > b_type_end && px <= b_stat_end) {
-                                                                bluetooth_set_sort(BT_SORT_STATUS);
-                                                            } else if (px > b_stat_end && px <= b_sig_end) {
-                                                                bluetooth_set_sort(BT_SORT_RSSI);
-                                                            } else if (px > b_sig_end && px <= b_addr_end) {
-                                                                bluetooth_set_sort(BT_SORT_ADDR);
+                                                            BtSortColumn click_col;
+                                                            if (bluetooth_sort_col_at_x(cur_left_w, px, &click_col)) {
+                                                                bluetooth_set_sort(click_col);
+                                                                save_xnutop_config_if_persisted();
                                                             }
-                                                            save_xnutop_config_if_persisted();
                                                         } else {
                                                             int row_idx = py - (g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 4);
                                                             if (row_idx >= 0) {

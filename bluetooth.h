@@ -13,6 +13,7 @@ typedef enum {
     BT_SORT_TYPE,
     BT_SORT_RSSI,
     BT_SORT_ADDR,
+    BT_SORT_BATTERY,
     BT_SORT_COUNT
 } BtSortColumn;
 
@@ -27,6 +28,9 @@ typedef struct {
     double last_seen;
     unsigned int class_of_device;
     int battery_percent; // -1 if unknown
+    int battery_left;    // -1 if unknown (e.g. AirPods L)
+    int battery_right;   // -1 if unknown (e.g. AirPods R)
+    int battery_case;    // -1 if unknown (e.g. AirPods Case)
     char services[256];
     int rssi_hist[BT_RSSI_HIST_LEN];
     int rssi_hist_count;
@@ -58,6 +62,7 @@ void bluetooth_set_sort_state(BtSortColumn col, bool desc);
 void bluetooth_toggle_sort_dir(void);
 BtSortColumn bluetooth_get_sort_col(void);
 bool bluetooth_get_sort_desc(void);
+bool bluetooth_sort_col_at_x(int width, int px, BtSortColumn *out_col);
 
 /* Rendering */
 int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scroll_offset, bool is_active);
