@@ -3881,6 +3881,123 @@ static void get_slice_dimmed(const char *src, int start_col, int target_w, char 
     snprintf(out, out_len, "\033[38;5;238m%s\033[0m", text);
 }
 
+static void peek_append_cell(char *out, size_t out_len, size_t *ooff,
+                             const char *glyph, int gbytes,
+                             bool has_bg, int bg_r, int bg_g, int bg_b,
+                             bool *last_has_bg, int *last_r, int *last_g, int *last_b,
+                             bool *styled_started) {
+    if (*ooff >= out_len - 48) return;
+    int dr = 0, dg = 0, db = 0;
+    if (has_bg) {
+        dr = 24 + ((bg_r - 24) * 38) / 100;
+        dg = 24 + ((bg_g - 24) * 38) / 100;
+        db = 24 + ((bg_b - 24) * 38) / 100;
+        if (dr < 40 && dg < 40 && db < 40) { dr = 42; dg = 42; db = 42; }
+        if (dr < 0) dr = 0; if (dr > 255) dr = 255;
+        if (dg < 0) dg = 0; if (dg > 255) dg = 255;
+        if (db < 0) db = 0; if (db > 255) db = 255;
+    }
+    if (!(*styled_started) || has_bg != *last_has_bg ||
+        (has_bg && (dr != *last_r || dg != *last_g || db != *last_b))) {
+        if (has_bg) {
+            *ooff += (size_t)snprintf(out + *ooff, out_len - *ooff,
+                                      "\033[0;38;5;247;48;2;%d;%d;%dm", dr, dg, db);
+        } else {
+            *ooff += (size_t)snprintf(out + *ooff, out_len - *ooff, "\033[0;38;5;238m");
+        }
+        *styled_started = true;
+        *last_has_bg = has_bg;
+        *last_r = dr; *last_g = dg; *last_b = db;
+    }
+    for (int k = 0; k < gbytes && glyph[k] && *ooff < out_len - 8; k++) {
+        out[(*ooff)++] = glyph[k];
+    }
+}
+
+static void get_slice_peek(const char *src, int start_col, int target_w, char *out, size_t out_len) {
+    if (target_w <= 0 || !out || out_len == 0) {
+        if (out && out_len > 0) out[0] = '\0';
+        return;
+    }
+    size_t ooff = 0;
+    int col = 0;
+    bool cur_has_bg = false;
+    int cur_bg[3] = { 0, 0, 0 };
+    bool last_has_bg = false, styled_started = false;
+    int last_r = -1, last_g = -1, last_b = -1;
+
+    const unsigned char *s = (const unsigned char *)src;
+    while (*s && col < start_col + target_w) {
+        if (*s == '\033') {
+            s++;
+            if (*s == '[') {
+                s++;
+                const unsigned char *seq_start = s;
+                while (*s && !((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z'))) s++;
+                char term = *s ? (char)*s++ : '\0';
+                if (term == 'm') {
+                    int toks[16], nt = 0, val = 0;
+                    bool in_num = false;
+                    for (const unsigned char *q = seq_start; q < s - 1; q++) {
+                        if (*q >= '0' && *q <= '9') {
+                            val = val * 10 + (*q - '0');
+                            in_num = true;
+                        } else if (*q == ';' || *q == ':') {
+                            if (nt < 16) toks[nt++] = in_num ? val : 0;
+                            val = 0; in_num = false;
+                        }
+                    }
+                    if (in_num && nt < 16) toks[nt++] = val;
+                    if (nt == 0) toks[nt++] = 0;
+                    for (int ti = 0; ti < nt; ti++) {
+                        int c = toks[ti];
+                        if (c == 0 || c == 49) {
+                            cur_has_bg = false;
+                        } else if (c >= 40 && c <= 47) {
+                            cur_has_bg = true;
+                            ansi_xterm256_to_rgb(c - 40, &cur_bg[0], &cur_bg[1], &cur_bg[2]);
+                        } else if (c >= 100 && c <= 107) {
+                            cur_has_bg = true;
+                            ansi_xterm256_to_rgb(8 + (c - 100), &cur_bg[0], &cur_bg[1], &cur_bg[2]);
+                        } else if (c == 48 && ti + 2 < nt && toks[ti + 1] == 5) {
+                            cur_has_bg = true;
+                            ansi_xterm256_to_rgb(toks[ti + 2], &cur_bg[0], &cur_bg[1], &cur_bg[2]);
+                            ti += 2;
+                        } else if (c == 48 && ti + 4 < nt && toks[ti + 1] == 2) {
+                            cur_has_bg = true;
+                            cur_bg[0] = toks[ti + 2]; cur_bg[1] = toks[ti + 3]; cur_bg[2] = toks[ti + 4];
+                            ti += 4;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        int char_len = 1, char_w = 1;
+        utf8_char_step((const char *)s, &char_len, &char_w);
+        if (col >= start_col && col + char_w <= start_col + target_w) {
+            peek_append_cell(out, out_len, &ooff, (const char *)s, char_len,
+                             cur_has_bg, cur_bg[0], cur_bg[1], cur_bg[2],
+                             &last_has_bg, &last_r, &last_g, &last_b, &styled_started);
+        } else if (col >= start_col && col < start_col + target_w) {
+            peek_append_cell(out, out_len, &ooff, " ", 1,
+                             cur_has_bg, cur_bg[0], cur_bg[1], cur_bg[2],
+                             &last_has_bg, &last_r, &last_g, &last_b, &styled_started);
+        }
+        col += char_w;
+        s += char_len;
+    }
+    while (col < start_col + target_w) {
+        if (col >= start_col) {
+            peek_append_cell(out, out_len, &ooff, " ", 1,
+                             cur_has_bg, cur_bg[0], cur_bg[1], cur_bg[2],
+                             &last_has_bg, &last_r, &last_g, &last_b, &styled_started);
+        }
+        col++;
+    }
+    snprintf(out + ooff, out_len - ooff, "\033[0m");
+}
+
 static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf) {
     char hdr[LINE_BUFFER_LEN];
     draw_section_header_to_buf(hdr, sizeof(hdr), SEC_PROC, target_w);
@@ -4488,7 +4605,7 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
                     else if (r == 2) snprintf(peek_src, sizeof(peek_src), "[→→]");
                 }
                 char peek_dim[LINE_BUFFER_LEN];
-                get_slice_dimmed(peek_src, 0, 6, peek_dim, sizeof(peek_dim));
+                get_slice_peek(peek_src, 0, 6, peek_dim, sizeof(peek_dim));
                 snprintf(g_render_lines[g_total_render_lines++], LINE_BUFFER_LEN,
                          "%s\033[38;5;238m │ \033[0m%s\033[38;5;238m│\033[0m%s",
                          left_buf, right_buf, peek_dim);
@@ -4970,12 +5087,12 @@ static void render_info_screen(int cols, int rows,
                 char rsrc[LINE_BUFFER_LEN] = {0};
                 if (r < g_right_line_count) snprintf(rsrc, sizeof(rsrc), "%s", g_right_lines[r]);
                 pad_line_to_width(rsrc, sizeof(rsrc), dash_right_w);
-                get_slice_dimmed(rsrc, dash_right_w - 6, 6, lp_dim, sizeof(lp_dim));
+                get_slice_peek(rsrc, dash_right_w - 6, 6, lp_dim, sizeof(lp_dim));
             } else {
                 char psrc[LINE_BUFFER_LEN] = {0};
                 if (r < pp_n) copy_info_slice(pp_p[r], pp_l[r], psrc, sizeof(psrc));
                 pad_info_col_line(psrc, sizeof(psrc), pp_col_w);
-                get_slice_dimmed(psrc, pp_col_w - 6, 6, lp_dim, sizeof(lp_dim));
+                get_slice_peek(psrc, pp_col_w - 6, 6, lp_dim, sizeof(lp_dim));
             }
             fputs(lp_dim, stdout);
             fputs("\033[38;5;238m│\033[0m", stdout);
@@ -5032,7 +5149,7 @@ static void render_info_screen(int cols, int rows,
             char rsrc[LINE_BUFFER_LEN] = {0};
             if (r < pn_n) copy_info_slice(pn_p[r], pn_l[r], rsrc, sizeof(rsrc));
             char rp_dim[LINE_BUFFER_LEN];
-            get_slice_dimmed(rsrc, 0, 6, rp_dim, sizeof(rp_dim));
+            get_slice_peek(rsrc, 0, 6, rp_dim, sizeof(rp_dim));
             fputs("\033[38;5;238m│\033[0m", stdout);
             fputs(rp_dim, stdout);
         }

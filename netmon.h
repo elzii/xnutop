@@ -95,6 +95,7 @@ uint64_t netmon_get_disp_tx(void);
 
 int  term_display_width(const char *s);
 void utf8_char_step(const char *s, int *out_bytes, int *out_width);
+void ansi_xterm256_to_rgb(int idx, int *r, int *g, int *b);
 int  ansi_table_fade_step(int row_idx, int visible_rows, int scroll_offset, int total_rows);
 void ansi_apply_vertical_fade(char *line, size_t maxlen, int fade_step, bool truecolor_blend);
 

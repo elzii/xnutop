@@ -274,7 +274,7 @@ static void ansi_16_to_rgb(int code, int *r, int *g, int *b) {
     *b = kPal[code][2];
 }
 
-static void xterm256_to_rgb(int idx, int *r, int *g, int *b) {
+void ansi_xterm256_to_rgb(int idx, int *r, int *g, int *b) {
     static const int kCube[6] = { 0, 95, 135, 175, 215, 255 };
     if (idx < 16) {
         ansi_16_to_rgb(idx, r, g, b);
@@ -374,7 +374,7 @@ void ansi_apply_vertical_fade(char *line, size_t maxlen, int fade_step, bool tru
                     ansi_16_to_rgb(8 + (code - 90), &cur_r, &cur_g, &cur_b);
                     fg_changed = true;
                 } else if (code == 38 && ti + 2 < nt && toks[ti + 1] == 5) {
-                    xterm256_to_rgb(toks[ti + 2], &cur_r, &cur_g, &cur_b);
+                    ansi_xterm256_to_rgb(toks[ti + 2], &cur_r, &cur_g, &cur_b);
                     fg_changed = true;
                     ti += 2;
                 } else if (code == 38 && ti + 4 < nt && toks[ti + 1] == 2) {
