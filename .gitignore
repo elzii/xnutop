@@ -1,4 +1,9 @@
 xnumemtop
+xnu_info
+scripts/*
+!scripts/*.m
+!scripts/*.sh
+!scripts/*.py
 *.o
 .DS_Store
 xnutop-v*
