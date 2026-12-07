@@ -31,6 +31,9 @@ typedef struct {
     int battery_left;    // -1 if unknown (e.g. AirPods L)
     int battery_right;   // -1 if unknown (e.g. AirPods R)
     int battery_case;    // -1 if unknown (e.g. AirPods Case)
+    unsigned int vendor_id;
+    unsigned int product_id;
+    unsigned int hci_handle;
     char services[256];
     int rssi_hist[BT_RSSI_HIST_LEN];
     int rssi_hist_count;

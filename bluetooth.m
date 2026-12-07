@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <IOBluetooth/IOBluetooth.h>
 #import <CoreBluetooth/CoreBluetooth.h>
+#import <OSLog/OSLog.h>
 #import <IOKit/IOKitLib.h>
 #import <objc/message.h>
 #import <pthread.h>
@@ -51,6 +52,19 @@ static BtScannerDelegate *g_scanner_del = nil;
 static IOBluetoothDeviceInquiry *g_inquiry = nil;
 static CbRssiMonitor *g_cb_monitor = nil;
 static dispatch_queue_t g_cb_queue = nil;
+static dispatch_queue_t g_oslog_queue = nil;
+static volatile bool g_oslog_busy = false;
+
+typedef struct {
+    unsigned int handle;
+    unsigned int vid;
+    unsigned int pid;
+    bool valid;
+} BtClassicHandleMap;
+
+static BtClassicHandleMap g_classic_handles[16];
+static int g_classic_handle_count = 0;
+static double g_oslog_last_backfill = 0.0;
 
 static double get_now_sec(void) {
     struct timeval tv;
@@ -203,19 +217,26 @@ static void poll_bt_hid_batteries(void) {
     while ((obj = IOIteratorNext(it)) != 0) {
         CFTypeRef addrRef = IORegistryEntryCreateCFProperty(obj, CFSTR("DeviceAddress"), kCFAllocatorDefault, 0);
         CFTypeRef batRef  = IORegistryEntryCreateCFProperty(obj, CFSTR("BatteryPercent"), kCFAllocatorDefault, 0);
-        if (addrRef && CFGetTypeID(addrRef) == CFStringGetTypeID() &&
-            batRef  && CFGetTypeID(batRef)  == CFNumberGetTypeID()) {
+        CFTypeRef vidRef  = IORegistryEntryCreateCFProperty(obj, CFSTR("VendorID"), kCFAllocatorDefault, 0);
+        CFTypeRef pidRef  = IORegistryEntryCreateCFProperty(obj, CFSTR("ProductID"), kCFAllocatorDefault, 0);
+        if (addrRef && CFGetTypeID(addrRef) == CFStringGetTypeID()) {
             char addrBuf[64] = {0};
-            int bat = -1;
-            if (CFStringGetCString((CFStringRef)addrRef, addrBuf, sizeof(addrBuf), kCFStringEncodingUTF8) &&
-                CFNumberGetValue((CFNumberRef)batRef, kCFNumberIntType, &bat)) {
-                // Normalize separators to '-'
+            if (CFStringGetCString((CFStringRef)addrRef, addrBuf, sizeof(addrBuf), kCFStringEncodingUTF8)) {
                 for (char *p = addrBuf; *p; p++) {
                     if (*p == ':') *p = '-';
                 }
+                int bat = -1, vid = 0, pid = 0;
+                bool has_bat = (batRef && CFGetTypeID(batRef) == CFNumberGetTypeID() &&
+                                CFNumberGetValue((CFNumberRef)batRef, kCFNumberIntType, &bat));
+                bool has_vid = (vidRef && CFGetTypeID(vidRef) == CFNumberGetTypeID() &&
+                                CFNumberGetValue((CFNumberRef)vidRef, kCFNumberIntType, &vid));
+                bool has_pid = (pidRef && CFGetTypeID(pidRef) == CFNumberGetTypeID() &&
+                                CFNumberGetValue((CFNumberRef)pidRef, kCFNumberIntType, &pid));
                 for (int i = 0; i < g_device_count; i++) {
                     if (strcasecmp(g_devices[i].address, addrBuf) == 0) {
-                        g_devices[i].battery_percent = bat;
+                        if (has_bat) g_devices[i].battery_percent = bat;
+                        if (has_vid && vid > 0) g_devices[i].vendor_id = (unsigned int)vid;
+                        if (has_pid && pid > 0) g_devices[i].product_id = (unsigned int)pid;
                         break;
                     }
                 }
@@ -223,6 +244,8 @@ static void poll_bt_hid_batteries(void) {
         }
         if (addrRef) CFRelease(addrRef);
         if (batRef) CFRelease(batRef);
+        if (vidRef) CFRelease(vidRef);
+        if (pidRef) CFRelease(pidRef);
         IOObjectRelease(obj);
     }
     IOObjectRelease(it);
@@ -546,6 +569,7 @@ static void internal_poll_paired(void) {
                 rec->last_seen = now;
             } else {
                 rec->battery_percent = -1;
+                rec->hci_handle = 0;
                 if (now - rec->last_seen > 12.0) {
                     rec->in_range = false;
                 }
@@ -555,6 +579,188 @@ static void internal_poll_paired(void) {
         poll_bt_hid_batteries();
         qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
         pthread_mutex_unlock(&g_bt_mutex);
+    }
+}
+
+static int find_mapped_handle(const BtClassicHandleMap *maps, int map_cnt, unsigned int vid, unsigned int pid) {
+    for (int i = 0; i < map_cnt; i++) {
+        if (maps[i].valid && maps[i].vid == vid && maps[i].pid == pid) {
+            return (int)maps[i].handle;
+        }
+    }
+    return -1;
+}
+
+static void upsert_handle_map(BtClassicHandleMap *maps, int *map_cnt, int max_maps,
+                              unsigned int handle, unsigned int vid, unsigned int pid) {
+    // Keep only the newest mapping encountered during reverse enumeration
+    for (int i = 0; i < *map_cnt; i++) {
+        if (maps[i].valid && (maps[i].handle == handle || (maps[i].vid == vid && maps[i].pid == pid))) {
+            return;
+        }
+    }
+    if (*map_cnt < max_maps) {
+        maps[*map_cnt].handle = handle;
+        maps[*map_cnt].vid = vid;
+        maps[*map_cnt].pid = pid;
+        maps[*map_cnt].valid = true;
+        (*map_cnt)++;
+    }
+}
+
+static void poll_classic_hid_rssi_via_oslog(void) {
+    @autoreleasepool {
+        struct { unsigned int vid; unsigned int pid; } targets[16];
+        int target_cnt = 0;
+
+        pthread_mutex_lock(&g_bt_mutex);
+        for (int i = 0; i < g_device_count && target_cnt < 16; i++) {
+            if (g_devices[i].connected && g_devices[i].vendor_id > 0 && g_devices[i].product_id > 0) {
+                targets[target_cnt].vid = g_devices[i].vendor_id;
+                targets[target_cnt].pid = g_devices[i].product_id;
+                target_cnt++;
+            }
+        }
+        // Drop cached handles for devices no longer connected
+        for (int m = 0; m < g_classic_handle_count; m++) {
+            bool still_conn = false;
+            for (int t = 0; t < target_cnt; t++) {
+                if (g_classic_handles[m].vid == targets[t].vid && g_classic_handles[m].pid == targets[t].pid) {
+                    still_conn = true;
+                    break;
+                }
+            }
+            if (!still_conn) g_classic_handles[m].valid = false;
+        }
+        pthread_mutex_unlock(&g_bt_mutex);
+
+        if (target_cnt == 0) {
+            g_oslog_busy = false;
+            return;
+        }
+
+        double now = get_now_sec();
+        bool any_unmapped = false;
+        for (int t = 0; t < target_cnt; t++) {
+            if (find_mapped_handle(g_classic_handles, g_classic_handle_count, targets[t].vid, targets[t].pid) < 0) {
+                any_unmapped = true;
+                break;
+            }
+        }
+        bool do_backfill = (any_unmapped && (g_oslog_last_backfill == 0.0 || (now - g_oslog_last_backfill) > 60.0));
+        if (do_backfill) g_oslog_last_backfill = now;
+
+        NSError *err = nil;
+        OSLogStore *store = [OSLogStore localStoreAndReturnError:&err];
+        if (!store || err) {
+            g_oslog_busy = false;
+            return;
+        }
+
+        double lookback = do_backfill ? -7200.0 : -12.0;
+        NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:lookback];
+        OSLogPosition *pos = [store positionWithTimeIntervalSinceEnd:0.0];
+        NSPredicate *pred = [NSPredicate predicateWithFormat:
+                             @"subsystem == %@ AND category == %@ AND (composedMessage CONTAINS %@ OR composedMessage CONTAINS %@)",
+                             @"com.apple.bluetooth", @"Server.Core", @"Classic [", @"connection handle 0x"];
+        OSLogEnumerator *enumObj = [store entriesEnumeratorWithOptions:OSLogEnumeratorReverse
+                                                            position:pos
+                                                           predicate:pred
+                                                               error:&err];
+        if (!enumObj || err) {
+            g_oslog_busy = false;
+            return;
+        }
+
+        typedef struct { unsigned int handle; int rssi; } FreshRssi;
+        FreshRssi fresh[16];
+        int fresh_cnt = 0;
+        BtClassicHandleMap scan_maps[16];
+        int scan_map_cnt = 0;
+
+        int scanned = 0;
+        for (OSLogEntry *entry in enumObj) {
+            if (!g_worker_running) break;
+            scanned++;
+            if (scanned > 50000) break;
+            if ([entry.date compare:cutoff] == NSOrderedAscending) break;
+
+            double age = -[entry.date timeIntervalSinceNow];
+            const char *msg = [entry.composedMessage UTF8String];
+            if (!msg) continue;
+
+            if (age <= 20.0 && strncmp(msg, "Classic [0x", 11) == 0) {
+                unsigned int hdl = 0;
+                int rval = 0;
+                const char *rp = strstr(msg, "rssi ");
+                if (rp && sscanf(msg, "Classic [0x%x]:", &hdl) == 1 &&
+                    sscanf(rp, "rssi %d", &rval) == 1 && rval < 0 && rval >= -127) {
+                    bool seen = false;
+                    for (int f = 0; f < fresh_cnt; f++) {
+                        if (fresh[f].handle == hdl) { seen = true; break; }
+                    }
+                    if (!seen && fresh_cnt < 16) {
+                        fresh[fresh_cnt].handle = hdl;
+                        fresh[fresh_cnt].rssi = rval;
+                        fresh_cnt++;
+                    }
+                }
+            } else {
+                const char *hp = strstr(msg, "connection handle 0x");
+                if (hp) {
+                    unsigned int hdl = 0, vid = 0, pid = 0;
+                    if (sscanf(hp, "connection handle 0x%x, vid = %*u (0x%x), pid = %*u (0x%x)", &hdl, &vid, &pid) == 3) {
+                        upsert_handle_map(scan_maps, &scan_map_cnt, 16, hdl, vid, pid);
+                    }
+                }
+            }
+
+            // Early exit once every target has a handle (in this scan or prior cache) and recent RSSIs are collected
+            bool all_ready = (age > 3.0 || fresh_cnt >= target_cnt);
+            if (all_ready) {
+                for (int t = 0; t < target_cnt; t++) {
+                    int h = find_mapped_handle(scan_maps, scan_map_cnt, targets[t].vid, targets[t].pid);
+                    if (h < 0) h = find_mapped_handle(g_classic_handles, g_classic_handle_count, targets[t].vid, targets[t].pid);
+                    if (h < 0) { all_ready = false; break; }
+                    bool have_rssi = false;
+                    for (int f = 0; f < fresh_cnt; f++) {
+                        if ((int)fresh[f].handle == h) { have_rssi = true; break; }
+                    }
+                    if (!have_rssi && age <= 3.0) { all_ready = false; break; }
+                }
+                if (all_ready) break;
+            }
+        }
+
+        // Preserve still-valid cached handles not overridden by newer scan entries
+        for (int m = 0; m < g_classic_handle_count && scan_map_cnt < 16; m++) {
+            if (!g_classic_handles[m].valid) continue;
+            upsert_handle_map(scan_maps, &scan_map_cnt, 16,
+                              g_classic_handles[m].handle, g_classic_handles[m].vid, g_classic_handles[m].pid);
+        }
+
+        pthread_mutex_lock(&g_bt_mutex);
+        memcpy(g_classic_handles, scan_maps, sizeof(g_classic_handles));
+        g_classic_handle_count = scan_map_cnt;
+
+        double upd_now = get_now_sec();
+        for (int i = 0; i < g_device_count; i++) {
+            BtDeviceRecord *rec = &g_devices[i];
+            if (!rec->connected || rec->vendor_id == 0 || rec->product_id == 0) continue;
+            int h = find_mapped_handle(g_classic_handles, g_classic_handle_count, rec->vendor_id, rec->product_id);
+            if (h < 0) continue;
+            rec->hci_handle = (unsigned int)h;
+            for (int f = 0; f < fresh_cnt; f++) {
+                if ((int)fresh[f].handle == h) {
+                    record_bt_rssi(rec, fresh[f].rssi);
+                    rec->in_range = true;
+                    rec->last_seen = upd_now;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_bt_mutex);
+        g_oslog_busy = false;
     }
 }
 
@@ -573,6 +779,7 @@ static void *bt_background_worker(void *arg) {
         [g_inquiry setInquiryLength:3];
         [g_inquiry setUpdateNewDeviceNames:YES];
         g_cb_queue = dispatch_queue_create("xnutop.cb.rssi", DISPATCH_QUEUE_SERIAL);
+        g_oslog_queue = dispatch_queue_create("xnutop.oslog.rssi", DISPATCH_QUEUE_SERIAL);
         g_cb_monitor = [[CbRssiMonitor alloc] init];
         g_cb_monitor.tracked = [NSMutableArray array];
         g_cb_monitor.cm = [[CBCentralManager alloc] initWithDelegate:g_cb_monitor
@@ -590,6 +797,12 @@ static void *bt_background_worker(void *arg) {
                 BOOL do_scan = g_powered_on ? YES : NO;
                 dispatch_async(g_cb_queue, ^{
                     [g_cb_monitor pollConnectedAndScan:do_scan];
+                });
+            }
+            if (g_powered_on && g_oslog_queue && !g_oslog_busy) {
+                g_oslog_busy = true;
+                dispatch_async(g_oslog_queue, ^{
+                    poll_classic_hid_rssi_via_oslog();
                 });
             }
 
@@ -615,6 +828,10 @@ static void *bt_background_worker(void *arg) {
 void bluetooth_init(void) {
     pthread_mutex_lock(&g_bt_mutex);
     memset(g_devices, 0, sizeof(g_devices));
+    memset(g_classic_handles, 0, sizeof(g_classic_handles));
+    g_classic_handle_count = 0;
+    g_oslog_last_backfill = 0.0;
+    g_oslog_busy = false;
     g_device_count = 0;
     g_selected_index = 0;
     g_sort_by = BT_SORT_STATUS;
@@ -644,6 +861,9 @@ void bluetooth_cleanup(void) {
         g_inquiry = nil;
     }
     pthread_join(g_worker_thread, NULL);
+    if (g_oslog_queue) {
+        dispatch_sync(g_oslog_queue, ^{});
+    }
     if (g_cb_monitor && g_cb_queue) {
         dispatch_sync(g_cb_queue, ^{
             [g_cb_monitor shutdown];
