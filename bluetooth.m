@@ -245,34 +245,58 @@ static BtDeviceRecord *find_or_create_device(const char *addr_str) {
     return rec;
 }
 
+static int bt_effective_rssi(int rssi) {
+    return (rssi < 0) ? rssi : -999;
+}
+
 static int compare_bt_devices(const void *a, const void *b) {
     const BtDeviceRecord *da = (const BtDeviceRecord *)a;
     const BtDeviceRecord *db = (const BtDeviceRecord *)b;
+    int score_a = da->connected ? 3 : (da->in_range ? 2 : 1);
+    int score_b = db->connected ? 3 : (db->in_range ? 2 : 1);
     int res = 0;
 
     switch (g_sort_by) {
-        case BT_SORT_STATUS: {
-            int score_a = da->connected ? 3 : (da->in_range ? 2 : 1);
-            int score_b = db->connected ? 3 : (db->in_range ? 2 : 1);
-            if (score_a != score_b) res = score_a - score_b;
-            else res = da->rssi - db->rssi;
+        case BT_SORT_STATUS:
+            if (score_a != score_b) {
+                res = score_a - score_b;
+            } else {
+                int ra = bt_effective_rssi(da->rssi);
+                int rb = bt_effective_rssi(db->rssi);
+                res = (ra != rb) ? (ra - rb) : strcasecmp(db->name, da->name);
+            }
             break;
-        }
         case BT_SORT_NAME:
             res = strcasecmp(da->name, db->name);
             break;
         case BT_SORT_TYPE:
             res = strcasecmp(da->type, db->type);
             break;
-        case BT_SORT_RSSI:
-            res = da->rssi - db->rssi;
-            break;
+        case BT_SORT_RSSI: {
+            bool has_a = (da->rssi < 0);
+            bool has_b = (db->rssi < 0);
+            if (has_a != has_b) return has_a ? -1 : 1; // No-signal ('---') always below active RSSI
+            if (has_a && da->rssi != db->rssi) {
+                res = da->rssi - db->rssi;
+                break;
+            }
+            if (score_a != score_b) return score_b - score_a;
+            return strcasecmp(da->name, db->name);
+        }
         case BT_SORT_ADDR:
             res = strcasecmp(da->address, db->address);
             break;
-        case BT_SORT_BATTERY:
-            res = da->battery_percent - db->battery_percent;
-            break;
+        case BT_SORT_BATTERY: {
+            bool has_a = (da->battery_percent >= 0);
+            bool has_b = (db->battery_percent >= 0);
+            if (has_a != has_b) return has_a ? -1 : 1; // Unknown ('---') always below known battery
+            if (has_a && da->battery_percent != db->battery_percent) {
+                res = da->battery_percent - db->battery_percent;
+                break;
+            }
+            if (score_a != score_b) return score_b - score_a;
+            return strcasecmp(da->name, db->name);
+        }
         default:
             break;
     }
