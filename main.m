@@ -5506,7 +5506,8 @@ int main(int argc, char **argv) {
         collect_cpu_gpu(&cg, currMem.used, currMem.total);
         collect_processes(currMem.total);
 
-        // Initialize Bluetooth monitor
+        // Initialize Bluetooth monitor (skip background threads in --once mode)
+        bluetooth_set_background(!g_once);
         bluetooth_init();
         bluetooth_poll();
 

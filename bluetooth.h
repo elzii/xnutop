@@ -43,6 +43,7 @@ typedef struct {
 } BtDeviceRecord;
 
 /* Lifecycle */
+void bluetooth_set_background(bool enabled);
 void bluetooth_init(void);
 void bluetooth_poll(void);
 void bluetooth_cleanup(void);

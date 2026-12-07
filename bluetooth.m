@@ -75,9 +75,13 @@ typedef struct {
     bool valid;
 } BtClassicHandleMap;
 
+#include <sys/stat.h>
 static BtClassicHandleMap g_classic_handles[16];
 static int g_classic_handle_count = 0;
 static double g_oslog_last_backfill = 0.0;
+static volatile bool g_handle_resolve_busy = false;
+static bool g_bt_bg_enabled = true;
+static bool g_worker_started = false;
 
 typedef struct {
     char uuid[40];
@@ -678,13 +682,52 @@ static void upsert_handle_map(BtClassicHandleMap *maps, int *map_cnt, int max_ma
     }
 }
 
+static void load_classic_handle_cache_locked(void) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.config/xnutop/bt_handles.cache", home);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    unsigned int vid = 0, pid = 0, hdl = 0;
+    while (fscanf(fp, "%x %x %x", &vid, &pid, &hdl) == 3) {
+        if (vid > 0 && pid > 0 && hdl > 0) {
+            upsert_handle_map(g_classic_handles, &g_classic_handle_count, 16, hdl, vid, pid);
+        }
+    }
+    fclose(fp);
+}
+
+static void save_classic_handle_cache_locked(void) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char dir1[512], dir2[512], path[512];
+    snprintf(dir1, sizeof(dir1), "%s/.config", home);
+    snprintf(dir2, sizeof(dir2), "%s/.config/xnutop", home);
+    mkdir(dir1, 0755);
+    mkdir(dir2, 0755);
+    snprintf(path, sizeof(path), "%s/bt_handles.cache", dir2);
+    FILE *fp = fopen(path, "w");
+    if (!fp) return;
+    for (int i = 0; i < g_classic_handle_count; i++) {
+        if (g_classic_handles[i].valid && g_classic_handles[i].vid > 0 && g_classic_handles[i].pid > 0) {
+            fprintf(fp, "%x %x %x\n", g_classic_handles[i].vid, g_classic_handles[i].pid, g_classic_handles[i].handle);
+        }
+    }
+    fclose(fp);
+}
+
 static void apply_classic_handle_rssis_locked(const BtClassicHandleMap *maps, int map_cnt,
                                             const unsigned int *hdls, const int *rssis, int cnt) {
+    bool map_added = false;
     for (int m = 0; m < map_cnt; m++) {
         if (!maps[m].valid) continue;
+        int prev_cnt = g_classic_handle_count;
         upsert_handle_map(g_classic_handles, &g_classic_handle_count, 16,
                           maps[m].handle, maps[m].vid, maps[m].pid);
+        if (g_classic_handle_count != prev_cnt) map_added = true;
     }
+    if (map_added) save_classic_handle_cache_locked();
     double upd_now = get_now_sec();
     for (int i = 0; i < g_device_count; i++) {
         BtDeviceRecord *rec = &g_devices[i];
@@ -771,9 +814,9 @@ static void resolve_classic_handles_oneshot(void) {
     g_oslog_last_backfill = now;
 
     FILE *fp = popen(
-        "/usr/bin/log show --last 30m --style compact --predicate "
+        "/usr/bin/log show --last 6h --style compact --predicate "
         "'subsystem == \"com.apple.bluetooth\" AND category == \"Server.Core\" "
-        "AND (eventMessage CONTAINS \"connection handle 0x\" OR eventMessage CONTAINS \"Classic [\")' "
+        "AND (composedMessage CONTAINS \"connection handle 0x\" OR composedMessage CONTAINS \"Classic [\")' "
         "2>/dev/null", "r");
     if (!fp) return;
 
@@ -811,6 +854,32 @@ static void resolve_classic_handles_oneshot(void) {
     pthread_mutex_unlock(&g_bt_mutex);
 }
 
+static void schedule_classic_handle_resolve_async(void) {
+    if (!g_worker_running || g_handle_resolve_busy) return;
+    // Quick unlocked check to avoid spawning utility block if already mapped
+    bool any_unmapped = false;
+    pthread_mutex_lock(&g_bt_mutex);
+    for (int i = 0; i < g_device_count; i++) {
+        if (g_devices[i].connected && g_devices[i].vendor_id > 0 && g_devices[i].product_id > 0) {
+            if (find_mapped_handle(g_classic_handles, g_classic_handle_count,
+                                   g_devices[i].vendor_id, g_devices[i].product_id) < 0) {
+                any_unmapped = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_bt_mutex);
+    if (!any_unmapped) return;
+
+    double now = get_now_sec();
+    if (g_oslog_last_backfill > 0.0 && (now - g_oslog_last_backfill) < 60.0) return;
+    g_handle_resolve_busy = true;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        resolve_classic_handles_oneshot();
+        g_handle_resolve_busy = false;
+    });
+}
+
 // Passive filtered `log stream` reader: zero .tracev3 chunk mmaps, zero OSLogCaptureInflightBuffers, ~0% CPU
 static void *bt_logstream_worker(void *arg) {
     (void)arg;
@@ -818,7 +887,8 @@ static void *bt_logstream_worker(void *arg) {
     for (int i = 0; i < 3 && g_worker_running; i++) usleep(80000);
     if (!g_worker_running) return NULL;
 
-    resolve_classic_handles_oneshot();
+    // Resolve any missing handles asynchronously so live `log stream` starts with zero delay
+    schedule_classic_handle_resolve_async();
 
     int pipefd[2];
     if (pipe(pipefd) != 0) return NULL;
@@ -833,7 +903,7 @@ static void *bt_logstream_worker(void *arg) {
     char *const argv[] = {
         "log", "stream", "--style", "compact", "--predicate",
         "subsystem == \"com.apple.bluetooth\" AND category == \"Server.Core\" "
-        "AND (eventMessage CONTAINS \"Classic [\" OR eventMessage CONTAINS \"connection handle 0x\")",
+        "AND (composedMessage CONTAINS \"Classic [\" OR composedMessage CONTAINS \"connection handle 0x\")",
         NULL
     };
     pid_t pid = -1;
@@ -929,7 +999,7 @@ static void *bt_background_worker(void *arg) {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3.0, false);
                 [g_inquiry stop];
                 if (g_worker_running && cycle > 0) {
-                    resolve_classic_handles_oneshot();
+                    schedule_classic_handle_resolve_async();
                 }
             }
 
@@ -978,6 +1048,7 @@ void bluetooth_init(void) {
     memset(g_devices, 0, sizeof(g_devices));
     memset(g_classic_handles, 0, sizeof(g_classic_handles));
     g_classic_handle_count = 0;
+    load_classic_handle_cache_locked();
     g_cb_uuid_cache_count = 0;
     g_oslog_last_backfill = 0.0;
     g_logstream_started = false;
@@ -994,8 +1065,17 @@ void bluetooth_init(void) {
 
     internal_poll_paired();
 
-    g_worker_running = true;
-    pthread_create(&g_worker_thread, NULL, bt_background_worker, NULL);
+    if (g_bt_bg_enabled) {
+        g_worker_running = true;
+        g_worker_started = (pthread_create(&g_worker_thread, NULL, bt_background_worker, NULL) == 0);
+    } else {
+        g_worker_running = false;
+        g_worker_started = false;
+    }
+}
+
+void bluetooth_set_background(bool enabled) {
+    g_bt_bg_enabled = enabled;
 }
 
 bool bluetooth_consume_dirty(void) {
@@ -1029,7 +1109,10 @@ void bluetooth_cleanup(void) {
         [g_inquiry stop];
         g_inquiry = nil;
     }
-    pthread_join(g_worker_thread, NULL);
+    if (g_worker_started) {
+        pthread_join(g_worker_thread, NULL);
+        g_worker_started = false;
+    }
     if (g_logstream_started) {
         pthread_join(g_logstream_thread, NULL);
         g_logstream_started = false;
