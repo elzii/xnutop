@@ -65,6 +65,15 @@ void netmon_set_totals(bool lifetime);
 void netmon_toggle_drawer(void);
 void netmon_toggle_chart(void);
 void netmon_set_chart_shown(bool shown);
+void netmon_set_fade_enabled(bool enabled);
+bool netmon_is_fade_enabled(void);
+void netmon_set_filter(const char *query);
+const char *netmon_get_filter(void);
+void netmon_toggle_grouping(void);
+void netmon_set_grouping(bool enabled);
+bool netmon_is_grouping(void);
+bool netmon_toggle_selected_group_expand(void);
+bool netmon_is_selected_group_parent(void);
 
 bool netmon_is_drawer_open(void);
 bool netmon_is_chart_shown(void);
@@ -86,6 +95,8 @@ uint64_t netmon_get_disp_tx(void);
 
 int  term_display_width(const char *s);
 void utf8_char_step(const char *s, int *out_bytes, int *out_width);
+int  ansi_table_fade_step(int row_idx, int visible_rows, int scroll_offset, int total_rows);
+void ansi_apply_vertical_fade(char *line, size_t maxlen, int fade_step, bool truecolor_blend);
 
 /* Process & Socket Inspection */
 bool netmon_get_selected_proc(NetProcessRecord *out);

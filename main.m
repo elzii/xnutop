@@ -97,22 +97,48 @@ static const char *kBrailleSpark[5][5] = {
 // ---------------------------------------------------------------------------
 // Global state
 // ---------------------------------------------------------------------------
+static double get_time_sec(void);
+
+static bool g_edge_fade_enabled = true;
+static bool g_edge_peek_enabled = true;
+static int  g_workspace_page = 0; // 0 = Dashboard, 1 = Info 1/2, 2 = Info 2/2
+static bool g_proc_group_mode = false;
+static SectionIndex g_search_target_sec = SEC_PROC;
+static char g_proc_expanded[32][64];
+static int  g_proc_expanded_count = 0;
+static double g_proc_start_time = 0.0;
+
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_need_render = 0;
+static volatile sig_atomic_t g_soft_render = 0;
 static double g_interval = 2.0;
 static bool g_show_hint = false;
 static bool g_show_cpu_graph = false;
 static bool g_proc_icons = false;
 static bool g_once = false;
 
-static bool g_show_info = false;
 static pthread_mutex_t g_info_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_info_pages[2][3][32768] = {{{0}}};
-static int  g_info_page = 0;
 static volatile bool g_info_loading = false;
+static bool g_info_prewarmed = false;
 static int  g_info_scroll = 0;
 static int  g_info_total_lines = 0;
 static int  g_info_visible_lines = 1;
+static int  g_info_sb_col = -1;
+static int  g_info_left_peek_w = 0;
+static int  g_info_right_peek_w = 0;
+
+typedef enum {
+    DRAG_NONE = 0,
+    DRAG_PROC,
+    DRAG_NET_PROC,
+    DRAG_BT,
+    DRAG_INFO
+} DragTarget;
+static DragTarget g_drag_target = DRAG_NONE;
+static int  g_last_left_w = 80;
+static int  g_last_right_w = 80;
+static int  g_last_right_peek = 0; // 7 when right 6-col peek gutter is active on Page 0
 
 static bool g_proc_search_mode = false;
 static bool g_kill_confirm_active = false;
@@ -126,14 +152,14 @@ static bool g_zoomed = false;
 static SectionIndex g_zoom_section = SEC_PROC;
 
 // Escape Menu & Config Persistence (~/.config/xnutop/xnutop.conf)
+#define MENU_ITEM_COUNT 6
 static bool g_menu_active = false;
-static int  g_menu_selected = 0; // 0 = Persist Settings, 1 = Quit
+static int  g_menu_selected = 0; // 0..4 toggles/rate, 5 = Quit
 static bool g_persist_settings = false;
 static int  g_menu_last_box_w = 0;
 static int  g_menu_last_pad_x = 0;
 static int  g_menu_last_pad_y = 0;
-static int  g_menu_btn0_rel_y = 0;
-static int  g_menu_btn1_rel_y = 0;
+static int  g_menu_item_rel_y[MENU_ITEM_COUNT] = {0};
 
 typedef struct {
     bool has_net_if;
@@ -148,6 +174,16 @@ typedef struct {
     bool has_bt_sort;
     int  bt_sort_col;
     bool bt_sort_desc;
+    bool has_edge_fade;
+    bool edge_fade;
+    bool has_edge_peek;
+    bool edge_peek;
+    bool has_group_procs;
+    bool group_procs;
+    bool has_bt_sparkline;
+    bool bt_sparkline;
+    bool has_refresh;
+    double refresh_interval;
 } LoadedSubsysConfig;
 
 static LoadedSubsysConfig g_loaded_subsys_cfg = {0};
@@ -253,9 +289,9 @@ static bool g_termios_saved = false;
 // ---------------------------------------------------------------------------
 static void restore_terminal(void) {
     if (g_termios_saved) {
-        // Disable SGR mouse tracking, leave alternate screen, restore cursor
+        // Disable SGR mouse tracking + drag, leave alternate screen, restore cursor
         if (!g_once) {
-            fputs("\033[?1000l\033[?1006l\033[?1049l\033[?25h\033[0m", stdout);
+            fputs("\033[?1002l\033[?1000l\033[?1006l\033[?1049l\033[?25h\033[0m", stdout);
         } else {
             fputs("\033[?25h\033[0m", stdout);
         }
@@ -278,8 +314,8 @@ static void setup_terminal(void) {
         tcsetattr(STDIN_FILENO, TCSANOW, &raw);
 
         if (!g_once) {
-            // Alternate screen, clear screen, enable SGR mouse tracking, hide cursor
-            fputs("\033[?1049h\033[2J\033[?1000h\033[?1006h\033[?25l", stdout);
+            // Alternate screen, clear screen, enable SGR mouse tracking + button-event drag, hide cursor
+            fputs("\033[?1049h\033[2J\033[?1000h\033[?1002h\033[?1006h\033[?25l", stdout);
             fflush(stdout);
         }
     }
@@ -870,6 +906,11 @@ typedef struct {
     double mem_pct;
     bool is_user;
     bool has_taskinfo;
+    double first_seen;
+    int group_count;
+    bool is_group_parent;
+    bool is_expanded;
+    bool is_group_child;
 } ProcessEntry;
 
 typedef struct {
@@ -994,6 +1035,34 @@ static int proc_compare(const void *a, const void *b) {
     return g_proc_sort_asc ? -res : res;
 }
 
+static bool is_proc_group_expanded(const char *name) {
+    for (int i = 0; i < g_proc_expanded_count; i++) {
+        if (strcasecmp(g_proc_expanded[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static bool toggle_proc_selected_group_expand(void) {
+    if (!g_proc_group_mode || g_filtered_count <= 0 || g_proc_selected < 0 || g_proc_selected >= g_filtered_count) {
+        return false;
+    }
+    ProcessEntry *sel = &g_filtered_procs[g_proc_selected];
+    if (!sel->is_group_parent && !sel->is_group_child) return false;
+    int found = -1;
+    for (int i = 0; i < g_proc_expanded_count; i++) {
+        if (strcasecmp(g_proc_expanded[i], sel->name) == 0) { found = i; break; }
+    }
+    if (found >= 0) {
+        for (int i = found; i < g_proc_expanded_count - 1; i++) {
+            snprintf(g_proc_expanded[i], sizeof(g_proc_expanded[i]), "%s", g_proc_expanded[i + 1]);
+        }
+        g_proc_expanded_count--;
+    } else if (g_proc_expanded_count < 32) {
+        snprintf(g_proc_expanded[g_proc_expanded_count++], sizeof(g_proc_expanded[0]), "%s", sel->name);
+    }
+    return true;
+}
+
 static void apply_process_filter(void) {
     free(g_filtered_procs);
     if (!g_prev_procs || g_prev_proc_count <= 0) {
@@ -1003,9 +1072,9 @@ static void apply_process_filter(void) {
         g_proc_scroll = 0;
         return;
     }
-    g_filtered_procs = (ProcessEntry *)malloc(sizeof(ProcessEntry) * (size_t)g_prev_proc_count);
-    g_filtered_count = 0;
 
+    ProcessEntry *matched = (ProcessEntry *)malloc(sizeof(ProcessEntry) * (size_t)g_prev_proc_count);
+    int matched_cnt = 0;
     for (int i = 0; i < g_prev_proc_count; i++) {
         if (g_search_query[0] != '\0') {
             char pidBuf[16];
@@ -1014,10 +1083,70 @@ static void apply_process_filter(void) {
                 continue;
             }
         }
-        g_filtered_procs[g_filtered_count++] = g_prev_procs[i];
+        ProcessEntry pe = g_prev_procs[i];
+        pe.group_count = 1;
+        pe.is_group_parent = false;
+        pe.is_expanded = false;
+        pe.is_group_child = false;
+        matched[matched_cnt++] = pe;
     }
 
-    qsort(g_filtered_procs, (size_t)g_filtered_count, sizeof(ProcessEntry), proc_compare);
+    if (!g_proc_group_mode) {
+        g_filtered_procs = matched;
+        g_filtered_count = matched_cnt;
+        qsort(g_filtered_procs, (size_t)g_filtered_count, sizeof(ProcessEntry), proc_compare);
+    } else {
+        ProcessEntry *parents = (ProcessEntry *)malloc(sizeof(ProcessEntry) * (size_t)(matched_cnt > 0 ? matched_cnt : 1));
+        int pcnt = 0;
+        for (int i = 0; i < matched_cnt; i++) {
+            int found = -1;
+            for (int k = 0; k < pcnt; k++) {
+                if (strcasecmp(parents[k].name, matched[i].name) == 0) { found = k; break; }
+            }
+            if (found < 0) {
+                ProcessEntry pr = matched[i];
+                pr.group_count = 1;
+                pr.is_group_parent = true;
+                pr.is_expanded = is_proc_group_expanded(pr.name);
+                parents[pcnt++] = pr;
+            } else {
+                ProcessEntry *pr = &parents[found];
+                pr->cpu_pct += matched[i].cpu_pct;
+                pr->mem_pct += matched[i].mem_pct;
+                pr->mem_bytes += matched[i].mem_bytes;
+                pr->total_time += matched[i].total_time;
+                if (matched[i].first_seen > pr->first_seen) pr->first_seen = matched[i].first_seen;
+                pr->group_count++;
+            }
+        }
+        qsort(parents, (size_t)pcnt, sizeof(ProcessEntry), proc_compare);
+
+        int cap = matched_cnt + pcnt;
+        g_filtered_procs = (ProcessEntry *)malloc(sizeof(ProcessEntry) * (size_t)(cap > 0 ? cap : 1));
+        g_filtered_count = 0;
+        for (int k = 0; k < pcnt; k++) {
+            if (parents[k].group_count == 1) parents[k].is_group_parent = false;
+            g_filtered_procs[g_filtered_count++] = parents[k];
+            if (parents[k].is_group_parent && parents[k].is_expanded) {
+                ProcessEntry children[128];
+                int ccnt = 0;
+                for (int i = 0; i < matched_cnt && ccnt < 128; i++) {
+                    if (strcasecmp(matched[i].name, parents[k].name) == 0) {
+                        ProcessEntry cr = matched[i];
+                        cr.is_group_child = true;
+                        children[ccnt++] = cr;
+                    }
+                }
+                qsort(children, (size_t)ccnt, sizeof(ProcessEntry), proc_compare);
+                for (int c = 0; c < ccnt; c++) {
+                    g_filtered_procs[g_filtered_count++] = children[c];
+                }
+            }
+        }
+        free(parents);
+        free(matched);
+    }
+
     if (g_filtered_count == 0) {
         g_proc_selected = 0;
         g_proc_scroll = 0;
@@ -1181,6 +1310,7 @@ static void collect_processes(uint64_t total_ram) {
     int ncpu = get_logical_cpu_count();
     bool need_ps_fallback = false;
 
+    double sample_now_sec = get_time_sec();
     for (int i = 0; i < count; i++) {
         pid_t p = kprocs[i].kp_proc.p_pid;
         if (p <= 0) continue;
@@ -1197,6 +1327,15 @@ static void collect_processes(uint64_t total_ram) {
         curr[valid].pid = p;
         curr[valid].is_user = is_user;
         curr[valid].gpu_time_ns = lookup_pid_gpu_ns(p, gpu_map, gpu_map_cnt);
+        curr[valid].first_seen = sample_now_sec;
+        if (g_prev_procs) {
+            for (int j = 0; j < g_prev_proc_count; j++) {
+                if (g_prev_procs[j].pid == p) {
+                    curr[valid].first_seen = g_prev_procs[j].first_seen;
+                    break;
+                }
+            }
+        }
 
         proc_name(p, curr[valid].name, sizeof(curr[valid].name));
         if (curr[valid].name[0] == '\0' && kprocs[i].kp_proc.p_comm[0] != '\0') {
@@ -1525,8 +1664,37 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
                          "\x1b[1;38;5;196m/%s%s\x1b[38;5;236;1m ",
                          g_search_query,
                          g_proc_search_mode ? "_" : "");
+            } else if (g_proc_group_mode) {
+                snprintf(right_part, sizeof(right_part), "[c] %s  [g] Grouped  [/] Search  [k] Kill ", cpu_mode_tag);
             } else {
                 snprintf(right_part, sizeof(right_part), "[c] %s  [/] Search  [k] Kill ", cpu_mode_tag);
+            }
+        } else if (idx == SEC_NET_PROC) {
+            const char *nf = netmon_get_filter();
+            bool typing_net = (g_proc_search_mode && g_search_target_sec == SEC_NET_PROC);
+            if (typing_net || (nf && nf[0] != '\0')) {
+                snprintf(right_part, sizeof(right_part),
+                         "\x1b[1;38;5;196m/%s%s%s ",
+                         nf ? nf : "",
+                         typing_net ? "_" : "",
+                         fg_restore);
+            } else if (netmon_is_grouping()) {
+                snprintf(right_part, sizeof(right_part), "%s[g] Grouped%s ",
+                         active ? "" : "\x1b[2m", active ? "" : "\x1b[22m");
+            } else {
+                right_part[0] = '\0';
+            }
+        } else if (idx == SEC_BT_DEVICES) {
+            const char *bf = bluetooth_get_filter();
+            bool typing_bt = (g_proc_search_mode && g_search_target_sec == SEC_BT_DEVICES);
+            if (typing_bt || (bf && bf[0] != '\0')) {
+                snprintf(right_part, sizeof(right_part),
+                         "\x1b[1;38;5;196m/%s%s%s ",
+                         bf ? bf : "",
+                         typing_bt ? "_" : "",
+                         fg_restore);
+            } else {
+                right_part[0] = '\0';
             }
         } else {
             right_part[0] = '\0';
@@ -1536,13 +1704,40 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
         if (idx == SEC_NET_CHART) {
             snprintf(right_part, sizeof(right_part), "[%s] ", netmon_get_current_ifname());
         } else if (idx == SEC_PROC) {
-            if (g_proc_search_mode || g_search_query[0] != '\0') {
+            bool typing_proc = (g_proc_search_mode && g_search_target_sec == SEC_PROC);
+            if (typing_proc || g_search_query[0] != '\0') {
                 snprintf(right_part, sizeof(right_part),
                          "\x1b[1;38;5;196m/%s%s\x1b[37;1m ",
                          g_search_query,
-                         g_proc_search_mode ? "_" : "");
+                         typing_proc ? "_" : "");
+            } else if (g_proc_group_mode) {
+                snprintf(right_part, sizeof(right_part), "\x1b[2m[c] %s  [g] Grouped  [/] Search  [k] Kill\x1b[22m ", cpu_mode_tag);
             } else {
                 snprintf(right_part, sizeof(right_part), "\x1b[2m[c] %s  [/] Search  [k] Kill\x1b[22m ", cpu_mode_tag);
+            }
+        } else if (idx == SEC_NET_PROC) {
+            const char *nf = netmon_get_filter();
+            bool typing_net = (g_proc_search_mode && g_search_target_sec == SEC_NET_PROC);
+            if (typing_net || (nf && nf[0] != '\0')) {
+                snprintf(right_part, sizeof(right_part),
+                         "\x1b[1;38;5;196m/%s%s\x1b[37;1m ",
+                         nf ? nf : "",
+                         typing_net ? "_" : "");
+            } else if (netmon_is_grouping()) {
+                snprintf(right_part, sizeof(right_part), "\x1b[2m[g] Grouped\x1b[22m ");
+            } else {
+                right_part[0] = '\0';
+            }
+        } else if (idx == SEC_BT_DEVICES) {
+            const char *bf = bluetooth_get_filter();
+            bool typing_bt = (g_proc_search_mode && g_search_target_sec == SEC_BT_DEVICES);
+            if (typing_bt || (bf && bf[0] != '\0')) {
+                snprintf(right_part, sizeof(right_part),
+                         "\x1b[1;38;5;196m/%s%s\x1b[37;1m ",
+                         bf ? bf : "",
+                         typing_bt ? "_" : "");
+            } else {
+                right_part[0] = '\0';
             }
         } else {
             right_part[0] = '\0';
@@ -1566,7 +1761,11 @@ static void draw_section_header_to_buf(char *buf, size_t maxlen, SectionIndex id
 
         // If full [c] mode + Search/Kill crowds out full title, drop the [c] tag before shrinking stats
         if (w_full_left + 1 + w_pct + 1 + w_right > width && !g_proc_search_mode && g_search_query[0] == '\0') {
-            snprintf(right_part, sizeof(right_part), active ? "[/] Search  [k] Kill " : "\x1b[2m[/] Search  [k] Kill\x1b[22m ");
+            if (g_proc_group_mode) {
+                snprintf(right_part, sizeof(right_part), active ? "[g] Grouped  [/] Search  [k] Kill " : "\x1b[2m[g] Grouped  [/] Search  [k] Kill\x1b[22m ");
+            } else {
+                snprintf(right_part, sizeof(right_part), active ? "[/] Search  [k] Kill " : "\x1b[2m[/] Search  [k] Kill\x1b[22m ");
+            }
             w_right = term_display_width(right_part);
         }
 
@@ -1659,14 +1858,16 @@ static int build_help_modal(char lines[32][LINE_BUFFER_LEN], int box_w) {
 
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "  \033[1;36m🎹 NAVIGATION & SHORTCUT KEYS\033[0m", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Tab / Shift+Tab]\033[0m  Hop section forward / backward", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[← / →]\033[0m            Cycle active network interface / Switch pane", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[↑ / ↓ / Wheel]\033[0m    Select & scroll table rows (PROC / NET / BT)", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[/] / [k]\033[0m          Search processes (PROC) / Kill -9 selected PID", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[← / →]\033[0m            Carousel page (Panes ⇋ Info 1/2 ⇋ Info 2/2)", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[[ / ]]\033[0m            Cycle active network interface (en0, lo0...)", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[↑ / ↓ / Wheel]\033[0m    Select & scroll (PROC / NET / BT / Info)", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[/] / [k]\033[0m          Filter active list (PROC/NET/BT) / Kill -9", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[g] / [Space]\033[0m      Group helpers / BT Sparkline / Expand group", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[s] / [r]\033[0m          Cycle sort column / Reverse sort direction (▲ / ▼)", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[c / m / p / n]\033[0m    CPU Per-Core/Total (c in PROC) | Quick sort (C/m/p/n)", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Enter] / [z]\033[0m      Inspect item (PROC/NET/BT) / Zoom pane fullscreen", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[t] / [L] / [i]\033[0m    Net Totals / Toggle Status Bar / System Info", box_w, clr);
-    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Esc] / [?] / [q]\033[0m  Open Menu (Persist/Quit) / Help / Quit", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[t] / [L] / [i]\033[0m    Net Totals / Toggle Status Bar / Info Jump", box_w, clr);
+    format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "   \033[1;33m[Esc] / [?] / [q]\033[0m  Settings Menu / Help / Quit", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "        \033[1;37mPress \033[1;33m'?'\033[1;37m, \033[1;33m[Esc]\033[1;37m, or click anywhere to close this popup\033[0m", box_w, clr);
 
@@ -1751,6 +1952,11 @@ static void save_xnutop_config(void) {
         fprintf(fp, "net_sort_desc = %s\n", netmon_get_sort_desc() ? "true" : "false");
         fprintf(fp, "bt_sort_col = %d\n", (int)bluetooth_get_sort_col());
         fprintf(fp, "bt_sort_desc = %s\n", bluetooth_get_sort_desc() ? "true" : "false");
+        fprintf(fp, "edge_fade = %s\n", g_edge_fade_enabled ? "true" : "false");
+        fprintf(fp, "edge_peek = %s\n", g_edge_peek_enabled ? "true" : "false");
+        fprintf(fp, "group_procs = %s\n", g_proc_group_mode ? "true" : "false");
+        fprintf(fp, "bt_sparkline = %s\n", bluetooth_is_sparkline() ? "true" : "false");
+        fprintf(fp, "refresh_interval = %.2f\n", g_interval);
     }
     fclose(fp);
 }
@@ -1841,6 +2047,24 @@ static void load_xnutop_config(void) {
             sub.bt_sort_col = atoi(v);
         } else if (strcmp(k, "bt_sort_desc") == 0) {
             sub.bt_sort_desc = parse_cfg_bool(v);
+        } else if (strcmp(k, "edge_fade") == 0) {
+            sub.has_edge_fade = true;
+            sub.edge_fade = parse_cfg_bool(v);
+        } else if (strcmp(k, "edge_peek") == 0) {
+            sub.has_edge_peek = true;
+            sub.edge_peek = parse_cfg_bool(v);
+        } else if (strcmp(k, "group_procs") == 0) {
+            sub.has_group_procs = true;
+            sub.group_procs = parse_cfg_bool(v);
+        } else if (strcmp(k, "bt_sparkline") == 0) {
+            sub.has_bt_sparkline = true;
+            sub.bt_sparkline = parse_cfg_bool(v);
+        } else if (strcmp(k, "refresh_interval") == 0) {
+            double iv = atof(v);
+            if (iv >= 0.1 && iv <= 60.0) {
+                sub.has_refresh = true;
+                sub.refresh_interval = iv;
+            }
         }
     }
     fclose(fp);
@@ -1851,6 +2075,10 @@ static void load_xnutop_config(void) {
         g_show_statusline = statusline;
         g_proc_sort_col = proc_scol;
         g_proc_sort_asc = proc_sasc;
+        if (sub.has_edge_fade) g_edge_fade_enabled = sub.edge_fade;
+        if (sub.has_edge_peek) g_edge_peek_enabled = sub.edge_peek;
+        if (sub.has_group_procs) g_proc_group_mode = sub.group_procs;
+        if (sub.has_refresh) g_interval = sub.refresh_interval;
         g_loaded_subsys_cfg = sub;
     }
 }
@@ -1871,6 +2099,17 @@ static void apply_loaded_subsys_config(void) {
     }
     if (g_loaded_subsys_cfg.has_bt_sort) {
         bluetooth_set_sort_state((BtSortColumn)g_loaded_subsys_cfg.bt_sort_col, g_loaded_subsys_cfg.bt_sort_desc);
+    }
+    if (g_loaded_subsys_cfg.has_edge_fade) {
+        netmon_set_fade_enabled(g_loaded_subsys_cfg.edge_fade);
+        bluetooth_set_fade_enabled(g_loaded_subsys_cfg.edge_fade);
+    }
+    if (g_loaded_subsys_cfg.has_group_procs) {
+        netmon_set_grouping(g_loaded_subsys_cfg.group_procs);
+        apply_process_filter();
+    }
+    if (g_loaded_subsys_cfg.has_bt_sparkline) {
+        bluetooth_set_sparkline(g_loaded_subsys_cfg.bt_sparkline);
     }
 }
 
@@ -1906,6 +2145,29 @@ static void append_menu_button(char lines[][LINE_BUFFER_LEN], int *idx, int box_
     format_modal_row_clr(lines[(*idx)++], LINE_BUFFER_LEN, top_row, box_w, bdr_clr);
     format_modal_row_clr(lines[(*idx)++], LINE_BUFFER_LEN, mid_row, box_w, bdr_clr);
     format_modal_row_clr(lines[(*idx)++], LINE_BUFFER_LEN, bot_row, box_w, bdr_clr);
+}
+
+static void append_menu_pill(char lines[][LINE_BUFFER_LEN], int *idx, int box_w,
+                             const char *bdr_clr, int pill_w, const char *label, bool selected) {
+    int inner_w = box_w - 2;
+    int left_pad = (inner_w - pill_w) / 2;
+    if (left_pad < 0) left_pad = 0;
+
+    char plain[256];
+    snprintf(plain, sizeof(plain), "%s %s", selected ? "▸" : " ", label);
+    int pw = term_display_width(plain);
+    int rpad = pill_w - 2 - pw;
+    if (rpad < 0) rpad = 0;
+
+    char row[LINE_BUFFER_LEN];
+    if (selected) {
+        snprintf(row, sizeof(row), "%*s\033[48;5;255;38;5;232;1m %s%*s \033[0m",
+                 left_pad, "", plain, rpad, "");
+    } else {
+        snprintf(row, sizeof(row), "%*s\033[38;5;252m %s%*s \033[0m",
+                 left_pad, "", plain, rpad, "");
+    }
+    format_modal_row_clr(lines[(*idx)++], LINE_BUFFER_LEN, row, box_w, bdr_clr);
 }
 
 static int build_menu_modal(char lines[64][LINE_BUFFER_LEN], int box_w) {
@@ -1947,19 +2209,37 @@ static int build_menu_modal(char lines[64][LINE_BUFFER_LEN], int box_w) {
     format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "├", NULL, "┤", box_w, clr);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
 
-    int btn_w = (inner_w >= 40) ? 34 : (inner_w > 6 ? inner_w - 4 : inner_w);
-    char persist_lbl[64];
-    snprintf(persist_lbl, sizeof(persist_lbl), "[%s]  Persist Settings", g_persist_settings ? "✓" : " ");
+    int pill_w = (inner_w >= 54) ? 50 : (inner_w > 6 ? inner_w - 4 : inner_w);
+    int btn_w  = (inner_w >= 40) ? 34 : (inner_w > 6 ? inner_w - 4 : inner_w);
+    char lbl[96];
 
-    g_menu_btn0_rel_y = idx;
-    append_menu_button(lines, &idx, box_w, clr, btn_w, persist_lbl, g_menu_selected == 0);
+    snprintf(lbl, sizeof(lbl), "[%s]  Persist Settings (~/.config/xnutop)", g_persist_settings ? "✓" : " ");
+    g_menu_item_rel_y[0] = idx;
+    append_menu_pill(lines, &idx, box_w, clr, pill_w, lbl, g_menu_selected == 0);
+
+    snprintf(lbl, sizeof(lbl), "[%s]  Edge Fade Effect (Top/bottom scroll)", g_edge_fade_enabled ? "✓" : " ");
+    g_menu_item_rel_y[1] = idx;
+    append_menu_pill(lines, &idx, box_w, clr, pill_w, lbl, g_menu_selected == 1);
+
+    snprintf(lbl, sizeof(lbl), "[%s]  Edge Peek Carousel (6-col preview)", g_edge_peek_enabled ? "✓" : " ");
+    g_menu_item_rel_y[2] = idx;
+    append_menu_pill(lines, &idx, box_w, clr, pill_w, lbl, g_menu_selected == 2);
+
+    snprintf(lbl, sizeof(lbl), "[%s]  Group Helper Procs ([g] collapse)", g_proc_group_mode ? "✓" : " ");
+    g_menu_item_rel_y[3] = idx;
+    append_menu_pill(lines, &idx, box_w, clr, pill_w, lbl, g_menu_selected == 3);
+
+    snprintf(lbl, sizeof(lbl), "⏱   Refresh Rate              ◀  %.1fs  ▶", g_interval);
+    g_menu_item_rel_y[4] = idx;
+    append_menu_pill(lines, &idx, box_w, clr, pill_w, lbl, g_menu_selected == 4);
+
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
-    g_menu_btn1_rel_y = idx;
-    append_menu_button(lines, &idx, box_w, clr, btn_w, "Quit", g_menu_selected == 1);
+    g_menu_item_rel_y[5] = idx;
+    append_menu_button(lines, &idx, box_w, clr, btn_w, "Quit", g_menu_selected == 5);
     format_modal_row_clr(lines[idx++], LINE_BUFFER_LEN, "", box_w, clr);
 
     format_modal_border_clr(lines[idx++], LINE_BUFFER_LEN, "├", NULL, "┤", box_w, clr);
-    const char *hint = "[↑/↓] Navigate   [Enter/Space] Select   [Esc] Close";
+    const char *hint = "[↑/↓] Navigate  [←/→] Rate  [Enter/Space] Toggle  [Esc] Close";
     int hpad = (inner_w - term_display_width(hint)) / 2;
     if (hpad < 1) hpad = 1;
     char ftr[LINE_BUFFER_LEN];
@@ -3693,12 +3973,15 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
 
     bool search_match_active = (g_search_query[0] != '\0');
     int ncpu = get_logical_cpu_count();
+    double now_sec = get_time_sec();
+    bool warmup_done = (g_proc_start_time > 0.0 && (now_sec - g_proc_start_time) > 3.5);
     for (int i = 0; i < proc_avail; i++) {
         int idx = g_proc_scroll + i;
         char line[LINE_BUFFER_LEN];
         if (idx < g_filtered_count) {
             ProcessEntry pe = g_filtered_procs[idx];
             bool is_selected = (g_current_section == SEC_PROC && idx == g_proc_selected);
+            bool is_new_pulse = (warmup_done && pe.first_seen > 0.0 && (now_sec - pe.first_seen) <= 2.5);
             const char *row_prefix = "";
             const char *row_suffix = "";
             if (search_match_active) {
@@ -3707,16 +3990,35 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
             } else if (is_selected) {
                 row_prefix = "\033[48;5;238m\033[1m";
                 row_suffix = "\033[0m";
+            } else if (is_new_pulse) {
+                row_prefix = "\033[1;32m";
+                row_suffix = "\033[0m";
+            }
+
+            char disp_name[128];
+            if (pe.is_group_parent) {
+                snprintf(disp_name, sizeof(disp_name), "%s %s (%d)",
+                         pe.is_expanded ? "▾" : "▸", pe.name, pe.group_count);
+            } else if (pe.is_group_child) {
+                snprintf(disp_name, sizeof(disp_name), "  └ %s", pe.name);
+            } else {
+                snprintf(disp_name, sizeof(disp_name), "%s", pe.name);
             }
 
             double disp_cpu = g_proc_cpu_per_core ? (pe.cpu_pct / (double)ncpu) : pe.cpu_pct;
             snprintf(line, sizeof(line), "  %s%-*d %-*.*s %6.1f%% %6.1f%% %*s%s",
                      row_prefix,
                      pid_col_w, pe.pid,
-                     name_col_w, name_col_w, pe.name,
+                     name_col_w, name_col_w, disp_name,
                      disp_cpu, pe.mem_pct,
                      bytes_col_w, [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String],
                      row_suffix);
+            if (g_edge_fade_enabled && !is_selected && !search_match_active && !is_new_pulse) {
+                int fstep = ansi_table_fade_step(i, proc_avail, g_proc_scroll, g_filtered_count);
+                if (fstep >= 0) {
+                    ansi_apply_vertical_fade(line, sizeof(line), fstep, false);
+                }
+            }
         } else {
             snprintf(line, sizeof(line), "  \033[38;5;240m--\033[0m");
         }
@@ -3727,91 +4029,29 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
     }
 }
 
-static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVols, NSUInteger prevVolCount,
-                       const MemoryStats *mem, const MemoryStats *prevMem,
-                       CpuGpuSnapshot *cg, int cols, int rows) {
+static void build_dashboard_buffers(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVols, NSUInteger prevVolCount,
+                                    const MemoryStats *mem, const MemoryStats *prevMem,
+                                    CpuGpuSnapshot *cg, int cols, int rows,
+                                    int *out_dual_pane, int *out_left_w, int *out_right_w, int *out_peek_r) {
     compute_volume_trends(vols, volCount, prevVols, prevVolCount);
 
     g_left_line_count = 0;
     g_right_line_count = 0;
-    g_total_render_lines = 0;
 
     char hdr[LINE_BUFFER_LEN];
     int panel_h = g_show_statusline ? (rows - 1) : rows;
     if (panel_h < 10) panel_h = 10;
 
-    if (g_zoomed) {
-        int full_h = panel_h;
-        for (int s = 0; s < SEC_COUNT; s++) {
-            g_sec_start[s] = -1;
-            g_sec_end[s] = -1;
-        }
-        g_current_section = g_zoom_section;
-        if (g_zoom_section == SEC_PROC) {
-            g_sec_start[SEC_PROC] = 0;
-            render_proc_section_lines(cols, full_h, false);
-            g_sec_end[SEC_PROC] = g_left_line_count - 1;
-        } else if (g_zoom_section == SEC_NET_PROC) {
-            g_sec_start[SEC_NET_PROC] = 0;
-            draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_PROC, cols);
-            buf_left_line("%s", hdr);
-            int net_rows = full_h - 1;
-            if (net_rows < 4) net_rows = 4;
-            int total_net_procs = netmon_get_proc_count();
-            int sel_idx = netmon_get_selected_index();
-            int visible_net_rows = net_rows - 2;
-            if (visible_net_rows < 1) visible_net_rows = 1;
-            g_last_net_visible = visible_net_rows;
-            if (g_net_follow_sel) {
-                if (sel_idx < g_net_proc_scroll) g_net_proc_scroll = sel_idx;
-                if (sel_idx >= g_net_proc_scroll + visible_net_rows) g_net_proc_scroll = sel_idx - visible_net_rows + 1;
-            }
-            if (g_net_proc_scroll < 0) g_net_proc_scroll = 0;
-            if (g_net_proc_scroll > total_net_procs - visible_net_rows) {
-                g_net_proc_scroll = (total_net_procs > visible_net_rows) ? (total_net_procs - visible_net_rows) : 0;
-            }
-            char proc_lines[128][1024];
-            int req_rows = net_rows > 128 ? 128 : net_rows;
-            int plines = netmon_render_proc_lines(proc_lines, req_rows, cols, g_net_proc_scroll, true);
-            for (int i = 0; i < plines; i++) buf_left_line("%s", proc_lines[i]);
-            g_sec_end[SEC_NET_PROC] = g_left_line_count - 1;
-        } else if (g_zoom_section == SEC_BT_DEVICES) {
-            g_sec_start[SEC_BT_DEVICES] = 0;
-            draw_section_header_to_buf(hdr, sizeof(hdr), SEC_BT_DEVICES, cols);
-            buf_left_line("%s", hdr);
-            int bt_rows = full_h - 1;
-            if (bt_rows < 4) bt_rows = 4;
-            int bt_total = bluetooth_get_count();
-            int bt_sel = bluetooth_get_selected_index();
-            int visible_bt_rows = bt_rows - 2;
-            if (visible_bt_rows < 1) visible_bt_rows = 1;
-            g_last_bt_visible = visible_bt_rows;
-            if (g_bt_follow_sel) {
-                if (bt_sel < g_bt_scroll) g_bt_scroll = bt_sel;
-                if (bt_sel >= g_bt_scroll + visible_bt_rows) g_bt_scroll = bt_sel - visible_bt_rows + 1;
-            }
-            if (g_bt_scroll < 0) g_bt_scroll = 0;
-            if (g_bt_scroll > bt_total - visible_bt_rows) {
-                g_bt_scroll = (bt_total > visible_bt_rows) ? (bt_total - visible_bt_rows) : 0;
-            }
-            char bt_lines[128][1024];
-            int req_rows = bt_rows > 128 ? 128 : bt_rows;
-            int blines = bluetooth_render_lines(bt_lines, req_rows, cols, g_bt_scroll, true);
-            for (int i = 0; i < blines; i++) buf_left_line("%s", bt_lines[i]);
-            g_sec_end[SEC_BT_DEVICES] = g_left_line_count - 1;
-        }
-        g_total_render_lines = 0;
-        for (int r = 0; r < g_left_line_count && g_total_render_lines < MAX_BUFFER_LINES; r++) {
-            snprintf(g_render_lines[g_total_render_lines++], LINE_BUFFER_LEN, "%s", g_left_lines[r]);
-            pad_line_to_width(g_render_lines[g_total_render_lines - 1], LINE_BUFFER_LEN, cols);
-        }
-        goto render_viewport;
-    }
-
     bool dual_pane = (cols >= 120);
+    int peek_r = (g_edge_peek_enabled && dual_pane && cols >= 140) ? 7 : 0;
     int left_w = dual_pane ? ((cols >= 180) ? 82 : 80) : cols;
-    int right_w = dual_pane ? (cols - left_w - 3) : cols;
+    int right_w = dual_pane ? (cols - left_w - 3 - peek_r) : cols;
     if (right_w < 50 && dual_pane) right_w = 50;
+
+    if (out_dual_pane) *out_dual_pane = dual_pane ? 1 : 0;
+    if (out_left_w)    *out_left_w = left_w;
+    if (out_right_w)   *out_right_w = right_w;
+    if (out_peek_r)    *out_peek_r = peek_r;
 
     int sepLeftWidth = left_w > 82 ? left_w - 4 : 76;
     int barLeftWidth = 20;
@@ -4111,11 +4351,113 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
         for (int i = 0; i < plines; i++) buf_left_line("%s", proc_lines[i]);
         g_sec_end[SEC_NET_PROC] = g_left_line_count - 1;
     }
+}
+
+static int split_info_lines(const char *buf, const char *ptrs[], int lens[], int max_lines);
+static void copy_info_slice(const char *ptr, int len, char *out, size_t out_sz);
+static void pad_info_col_line(char *line, size_t maxlen, int target_w);
+
+static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVols, NSUInteger prevVolCount,
+                       const MemoryStats *mem, const MemoryStats *prevMem,
+                       CpuGpuSnapshot *cg, int cols, int rows) {
+    g_total_render_lines = 0;
+    int panel_h = g_show_statusline ? (rows - 1) : rows;
+    if (panel_h < 10) panel_h = 10;
+
+    if (g_zoomed) {
+        g_left_line_count = 0;
+        g_right_line_count = 0;
+        g_last_right_peek = 0;
+        char hdr[LINE_BUFFER_LEN];
+        int full_h = panel_h;
+        for (int s = 0; s < SEC_COUNT; s++) {
+            g_sec_start[s] = -1;
+            g_sec_end[s] = -1;
+        }
+        g_current_section = g_zoom_section;
+        if (g_zoom_section == SEC_PROC) {
+            g_sec_start[SEC_PROC] = 0;
+            render_proc_section_lines(cols, full_h, false);
+            g_sec_end[SEC_PROC] = g_left_line_count - 1;
+        } else if (g_zoom_section == SEC_NET_PROC) {
+            g_sec_start[SEC_NET_PROC] = 0;
+            draw_section_header_to_buf(hdr, sizeof(hdr), SEC_NET_PROC, cols);
+            buf_left_line("%s", hdr);
+            int net_rows = full_h - 1;
+            if (net_rows < 4) net_rows = 4;
+            int total_net_procs = netmon_get_proc_count();
+            int sel_idx = netmon_get_selected_index();
+            int visible_net_rows = net_rows - 2;
+            if (visible_net_rows < 1) visible_net_rows = 1;
+            g_last_net_visible = visible_net_rows;
+            if (g_net_follow_sel) {
+                if (sel_idx < g_net_proc_scroll) g_net_proc_scroll = sel_idx;
+                if (sel_idx >= g_net_proc_scroll + visible_net_rows) g_net_proc_scroll = sel_idx - visible_net_rows + 1;
+            }
+            if (g_net_proc_scroll < 0) g_net_proc_scroll = 0;
+            if (g_net_proc_scroll > total_net_procs - visible_net_rows) {
+                g_net_proc_scroll = (total_net_procs > visible_net_rows) ? (total_net_procs - visible_net_rows) : 0;
+            }
+            char proc_lines[128][1024];
+            int req_rows = net_rows > 128 ? 128 : net_rows;
+            int plines = netmon_render_proc_lines(proc_lines, req_rows, cols, g_net_proc_scroll, true);
+            for (int i = 0; i < plines; i++) buf_left_line("%s", proc_lines[i]);
+            g_sec_end[SEC_NET_PROC] = g_left_line_count - 1;
+        } else if (g_zoom_section == SEC_BT_DEVICES) {
+            g_sec_start[SEC_BT_DEVICES] = 0;
+            draw_section_header_to_buf(hdr, sizeof(hdr), SEC_BT_DEVICES, cols);
+            buf_left_line("%s", hdr);
+            int bt_rows = full_h - 1;
+            if (bt_rows < 4) bt_rows = 4;
+            int bt_total = bluetooth_get_count();
+            int bt_sel = bluetooth_get_selected_index();
+            int visible_bt_rows = bt_rows - 2;
+            if (visible_bt_rows < 1) visible_bt_rows = 1;
+            g_last_bt_visible = visible_bt_rows;
+            if (g_bt_follow_sel) {
+                if (bt_sel < g_bt_scroll) g_bt_scroll = bt_sel;
+                if (bt_sel >= g_bt_scroll + visible_bt_rows) g_bt_scroll = bt_sel - visible_bt_rows + 1;
+            }
+            if (g_bt_scroll < 0) g_bt_scroll = 0;
+            if (g_bt_scroll > bt_total - visible_bt_rows) {
+                g_bt_scroll = (bt_total > visible_bt_rows) ? (bt_total - visible_bt_rows) : 0;
+            }
+            char bt_lines[128][1024];
+            int req_rows = bt_rows > 128 ? 128 : bt_rows;
+            int blines = bluetooth_render_lines(bt_lines, req_rows, cols, g_bt_scroll, true);
+            for (int i = 0; i < blines; i++) buf_left_line("%s", bt_lines[i]);
+            g_sec_end[SEC_BT_DEVICES] = g_left_line_count - 1;
+        }
+        for (int r = 0; r < g_left_line_count && g_total_render_lines < MAX_BUFFER_LINES; r++) {
+            snprintf(g_render_lines[g_total_render_lines++], LINE_BUFFER_LEN, "%s", g_left_lines[r]);
+            pad_line_to_width(g_render_lines[g_total_render_lines - 1], LINE_BUFFER_LEN, cols);
+        }
+        goto render_viewport;
+    }
+
+    int dual_pane_i = 0, left_w = cols, right_w = cols, peek_r = 0;
+    build_dashboard_buffers(vols, volCount, prevVols, prevVolCount, mem, prevMem, cg,
+                            cols, rows, &dual_pane_i, &left_w, &right_w, &peek_r);
+    bool dual_pane = (dual_pane_i != 0);
+    g_last_left_w = left_w;
+    g_last_right_w = right_w;
+    g_last_right_peek = peek_r;
 
     // -----------------------------------------------------------------------
-    // COMPOSITOR: Side-by-Side Dual Pane Assembly
+    // COMPOSITOR: Side-by-Side Dual Pane Assembly (+ Optional 6-Col Info Peek)
     // -----------------------------------------------------------------------
     if (dual_pane) {
+        char copy_p1_c1[32768];
+        const char *p1_c1_p[512];
+        int p1_c1_l[512];
+        int p1_c1_n = 0;
+        if (peek_r > 0) {
+            pthread_mutex_lock(&g_info_mutex);
+            snprintf(copy_p1_c1, sizeof(copy_p1_c1), "%s", g_info_pages[0][0]);
+            pthread_mutex_unlock(&g_info_mutex);
+            p1_c1_n = split_info_lines(copy_p1_c1, p1_c1_p, p1_c1_l, 512);
+        }
+
         int max_rows = g_left_line_count > g_right_line_count ? g_left_line_count : g_right_line_count;
         g_total_render_lines = 0;
         for (int r = 0; r < max_rows && g_total_render_lines < MAX_BUFFER_LINES; r++) {
@@ -4136,8 +4478,24 @@ static void render_all(VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVo
             }
             pad_line_to_width(right_buf, sizeof(right_buf), right_w);
 
-            snprintf(g_render_lines[g_total_render_lines++], LINE_BUFFER_LEN,
-                     "%s\033[38;5;238m │ \033[0m%s", left_buf, right_buf);
+            if (peek_r > 0) {
+                char peek_src[LINE_BUFFER_LEN] = {0};
+                if (r < p1_c1_n) {
+                    copy_info_slice(p1_c1_p[r], p1_c1_l[r], peek_src, sizeof(peek_src));
+                } else if (p1_c1_n == 0) {
+                    if (r == 0) snprintf(peek_src, sizeof(peek_src), "INFO 1");
+                    else if (r == 1) snprintf(peek_src, sizeof(peek_src), "RAM/GP");
+                    else if (r == 2) snprintf(peek_src, sizeof(peek_src), "[→→]");
+                }
+                char peek_dim[LINE_BUFFER_LEN];
+                get_slice_dimmed(peek_src, 0, 6, peek_dim, sizeof(peek_dim));
+                snprintf(g_render_lines[g_total_render_lines++], LINE_BUFFER_LEN,
+                         "%s\033[38;5;238m │ \033[0m%s\033[38;5;238m│\033[0m%s",
+                         left_buf, right_buf, peek_dim);
+            } else {
+                snprintf(g_render_lines[g_total_render_lines++], LINE_BUFFER_LEN,
+                         "%s\033[38;5;238m │ \033[0m%s", left_buf, right_buf);
+            }
         }
     } else {
         g_total_render_lines = 0;
@@ -4275,7 +4633,7 @@ render_viewport:
                          " 🎹 \x1b[1m\x1b[38;5;124mKILL CONFIRM:\x1b[22m \x1b[38;5;244m[y/Enter] Send SIGKILL (-9) | [n/Esc] Cancel\x1b[39m");
             } else if (g_menu_active) {
                 snprintf(status_left, sizeof(status_left),
-                         " 🎹 \x1b[1mMENU:\x1b[22m \x1b[38;5;244m[↑/↓] Navigate | [Enter/Space] Toggle/Activate | [Esc] Close Menu\x1b[39m");
+                         " 🎹 \x1b[1mMENU:\x1b[22m \x1b[38;5;244m[↑/↓] Navigate | [←/→] Rate | [Enter/Space] Toggle | [Esc] Close Menu\x1b[39m");
             } else if (g_proc_detail_active) {
                 snprintf(status_left, sizeof(status_left),
                          " 🎹 \x1b[1mPROC INSPECTOR:\x1b[22m \x1b[38;5;244mPID %d (%s) | [↑/↓/Wheel] Scroll | [k] Kill (-9) | [Esc] Close\x1b[39m",
@@ -4293,10 +4651,10 @@ render_viewport:
                          " 🎹 \x1b[1mHELP:\x1b[22m \x1b[38;5;244mPress '?', [Esc], or click anywhere to close\x1b[39m");
             } else if (g_proc_search_mode) {
                 snprintf(status_left, sizeof(status_left),
-                         " 🎹 \x1b[1m\x1b[38;5;124mSEARCH:\x1b[22m \x1b[38;5;244mType filter text | [Enter] Apply | [Backspace] Delete | [Esc] Clear\x1b[39m");
+                         " 🎹 \x1b[1m\x1b[38;5;124mFILTER:\x1b[22m \x1b[38;5;244mType filter text | [Enter] Apply | [Backspace] Delete | [Esc] Clear\x1b[39m");
             } else {
                 snprintf(status_left, sizeof(status_left),
-                         " 🎹 \x1b[1mBINDS:\x1b[22m \x1b[38;5;244m[Tab] Section | [←/→] IF/Panes | [↑/↓] Select | [Enter] Inspect | [z] Zoom | [/] Search | [k] Kill | [i] Info | [L] Bar | [Esc] Menu | [?] Help\x1b[39m");
+                         " 🎹 \x1b[1mBINDS:\x1b[22m \x1b[38;5;244m[Tab] Sec | [←/→] Carousel | [[/]] NetIF | [g] Group | [/] Filter | [Enter] Inspect | [z] Zoom | [Esc] Menu | [?] Help\x1b[39m");
             }
 
             if (g_zoomed) {
@@ -4310,7 +4668,16 @@ render_viewport:
                 if (gap < 1) gap = 1;
                 printf("\x1b[48;5;232m%s%*s%s\x1b[K\x1b[0m", status_left, gap, "", zbadge);
             } else {
-                printf("\x1b[48;5;232m%s\x1b[K\x1b[0m", status_left);
+                const char *pg_badge = (peek_r > 0) ? "\x1b[38;5;244m[DASH | 1/2 | 2/2 ▶] \x1b[39m" : "";
+                if (pg_badge[0]) {
+                    int lw = term_display_width(status_left);
+                    int rw = term_display_width(pg_badge);
+                    int gap = cols - lw - rw;
+                    if (gap < 1) gap = 1;
+                    printf("\x1b[48;5;232m%s%*s%s\x1b[K\x1b[0m", status_left, gap, "", pg_badge);
+                } else {
+                    printf("\x1b[48;5;232m%s\x1b[K\x1b[0m", status_left);
+                }
             }
         }
         fflush(stdout);
@@ -4351,7 +4718,7 @@ static void on_xnu_info_pages_progress(
     snprintf(g_info_pages[1][1], sizeof(g_info_pages[1][1]), "%s", p2_c2 ? p2_c2 : "");
     snprintf(g_info_pages[1][2], sizeof(g_info_pages[1][2]), "%s", p2_c3 ? p2_c3 : "");
     pthread_mutex_unlock(&g_info_mutex);
-    g_need_render = 1;
+    g_soft_render = 1;
 }
 
 static void *info_worker_thread(void *arg) {
@@ -4360,7 +4727,7 @@ static void *info_worker_thread(void *arg) {
     pthread_mutex_lock(&g_info_mutex);
     g_info_loading = false;
     pthread_mutex_unlock(&g_info_mutex);
-    g_need_render = 1;
+    g_soft_render = 1;
     return NULL;
 }
 
@@ -4371,8 +4738,11 @@ static void start_info_collection(void) {
         return;
     }
     g_info_loading = true;
-    for (int p = 0; p < 2; p++) {
-        for (int c = 0; c < 3; c++) g_info_pages[p][c][0] = '\0';
+    if (!g_info_prewarmed) {
+        for (int p = 0; p < 2; p++) {
+            for (int c = 0; c < 3; c++) g_info_pages[p][c][0] = '\0';
+        }
+        g_info_prewarmed = true;
     }
     g_info_scroll = 0;
     pthread_mutex_unlock(&g_info_mutex);
@@ -4443,18 +4813,45 @@ static void pad_info_col_line(char *line, size_t maxlen, int target_w) {
     pad_line_to_width(line, maxlen, target_w);
 }
 
-static void render_info_screen(int cols, int rows) {
-    int page = g_info_page;
+static void render_info_screen(int cols, int rows,
+                               VolumeInfo *vols, NSUInteger volCount, VolumeInfo *prevVols, NSUInteger prevVolCount,
+                               const MemoryStats *mem, const MemoryStats *prevMem, CpuGpuSnapshot *cg) {
+    int page = g_workspace_page - 1;
     if (page < 0) page = 0;
     if (page > 1) page = 1;
 
+    bool do_peek = (g_edge_peek_enabled && cols >= 140);
+    int left_peek_w  = do_peek ? 7 : 0;                  // 6 dimmed cols + "│"
+    int right_peek_w = (do_peek && page == 0) ? 7 : 0;   // "│" + 6 dimmed cols (only on Info 1/2 -> 2/2)
+    int info_w = cols - left_peek_w - right_peek_w;
+    g_info_left_peek_w = left_peek_w;
+    g_info_right_peek_w = right_peek_w;
+
+    // Prepare adjacent-page buffers under mutex (current page + peek page)
     pthread_mutex_lock(&g_info_mutex);
     char copy_c1[32768], copy_c2[32768], copy_c3[32768];
     snprintf(copy_c1, sizeof(copy_c1), "%s", g_info_pages[page][0]);
     snprintf(copy_c2, sizeof(copy_c2), "%s", g_info_pages[page][1]);
     snprintf(copy_c3, sizeof(copy_c3), "%s", g_info_pages[page][2]);
+
+    char peek_next_buf[32768] = {0};
+    char peek_prev_c1[32768] = {0}, peek_prev_c2[32768] = {0}, peek_prev_c3[32768] = {0};
+    if (right_peek_w > 0) {
+        snprintf(peek_next_buf, sizeof(peek_next_buf), "%s", g_info_pages[1][0]);
+    }
+    if (left_peek_w > 0 && page == 1) {
+        snprintf(peek_prev_c1, sizeof(peek_prev_c1), "%s", g_info_pages[0][0]);
+        snprintf(peek_prev_c2, sizeof(peek_prev_c2), "%s", g_info_pages[0][1]);
+        snprintf(peek_prev_c3, sizeof(peek_prev_c3), "%s", g_info_pages[0][2]);
+    }
     bool loading = g_info_loading;
     pthread_mutex_unlock(&g_info_mutex);
+
+    int dash_right_w = 0;
+    if (left_peek_w > 0 && page == 0) {
+        build_dashboard_buffers(vols, volCount, prevVols, prevVolCount, mem, prevMem, cg,
+                                cols, rows, NULL, NULL, &dash_right_w, NULL);
+    }
 
     const char *c1_p[512], *c2_p[512], *c3_p[512];
     int c1_l[512], c2_l[512], c3_l[512];
@@ -4462,10 +4859,12 @@ static void render_info_screen(int cols, int rows) {
     int c2_n = split_info_lines(copy_c2, c2_p, c2_l, 512);
     int c3_n = split_info_lines(copy_c3, c3_p, c3_l, 512);
 
-    // 3 columns for wide terminals (>= 180): Col1=RAM/GPU/CPU/NET, Col2=BATTERY/SYSTEM, Col3=USB
-    // 2 columns for medium (>= 120): Left=Col1, Right=Col2+Col3 stacked
-    // 1 column for narrow (< 120): stacked
-    int num_cols = (cols >= 180) ? 3 : ((cols >= 120) ? 2 : 1);
+    const char *pn_p[512];
+    int pn_l[512];
+    int pn_n = (right_peek_w > 0) ? split_info_lines(peek_next_buf, pn_p, pn_l, 512) : 0;
+
+    // 3 columns for wide info_w (>= 165), 2 columns for medium (>= 105), 1 column for narrow (< 105)
+    int num_cols = (info_w >= 165) ? 3 : ((info_w >= 105) ? 2 : 1);
 
     // Prepare combined right array if 2-col or stacked array if 1-col
     const char *r2_p[1024];
@@ -4483,6 +4882,38 @@ static void render_info_screen(int cols, int rows) {
         for (int i = 0; i < c3_n && r2_n < 1024; i++) { r2_p[r2_n] = c3_p[i]; r2_l[r2_n] = c3_l[i]; r2_n++; }
     }
 
+    // Prepare Page 1 last column for Page 2's Left Peek
+    const char *pp_p[1024];
+    int pp_l[1024];
+    int pp_n = 0;
+    int pp_col_w = 50;
+    if (left_peek_w > 0 && page == 1) {
+        const char *pc1_p[512], *pc2_p[512], *pc3_p[512];
+        int pc1_l[512], pc2_l[512], pc3_l[512];
+        int pc1_n = split_info_lines(peek_prev_c1, pc1_p, pc1_l, 512);
+        int pc2_n = split_info_lines(peek_prev_c2, pc2_p, pc2_l, 512);
+        int pc3_n = split_info_lines(peek_prev_c3, pc3_p, pc3_l, 512);
+        int p1_info_w = cols - 14;
+        int p1_cols = (p1_info_w >= 165) ? 3 : ((p1_info_w >= 105) ? 2 : 1);
+        if (p1_cols == 3) {
+            int pw1 = (p1_info_w - 6) / 3;
+            int pw2 = (p1_info_w - 6) / 3;
+            pp_col_w = p1_info_w - 6 - pw1 - pw2;
+            for (int i = 0; i < pc3_n && pp_n < 1024; i++) { pp_p[pp_n] = pc3_p[i]; pp_l[pp_n] = pc3_l[i]; pp_n++; }
+        } else if (p1_cols == 2) {
+            int pw1 = (p1_info_w >= 140) ? 62 : ((p1_info_w - 3) / 2);
+            pp_col_w = p1_info_w - 3 - pw1;
+            for (int i = 0; i < pc2_n && pp_n < 1024; i++) { pp_p[pp_n] = pc2_p[i]; pp_l[pp_n] = pc2_l[i]; pp_n++; }
+            if (pc2_n > 0 && pc3_n > 0 && pp_n < 1024) { pp_p[pp_n] = ""; pp_l[pp_n] = 0; pp_n++; }
+            for (int i = 0; i < pc3_n && pp_n < 1024; i++) { pp_p[pp_n] = pc3_p[i]; pp_l[pp_n] = pc3_l[i]; pp_n++; }
+        } else {
+            pp_col_w = p1_info_w;
+            for (int i = 0; i < pc1_n && pp_n < 1024; i++) { pp_p[pp_n] = pc1_p[i]; pp_l[pp_n] = pc1_l[i]; pp_n++; }
+            for (int i = 0; i < pc2_n && pp_n < 1024; i++) { pp_p[pp_n] = pc2_p[i]; pp_l[pp_n] = pc2_l[i]; pp_n++; }
+            for (int i = 0; i < pc3_n && pp_n < 1024; i++) { pp_p[pp_n] = pc3_p[i]; pp_l[pp_n] = pc3_l[i]; pp_n++; }
+        }
+    }
+
     int total_lines = 0;
     if (num_cols == 3) {
         total_lines = c1_n;
@@ -4494,7 +4925,7 @@ static void render_info_screen(int cols, int rows) {
         total_lines = r2_n;
     }
 
-    int visible_height = rows - 1;
+    int visible_height = g_show_statusline ? (rows - 1) : rows;
     if (visible_height < 1) visible_height = 1;
 
     bool has_sb = (total_lines > visible_height);
@@ -4516,21 +4947,50 @@ static void render_info_screen(int cols, int rows) {
         thumb_bot = thumb_top + thumb_h - 1;
     }
 
-    int avail_w = cols - (has_sb ? 2 : 0);
+    int avail_w = info_w - (has_sb ? 2 : 0);
+    g_info_sb_col = has_sb ? (left_peek_w + avail_w + 2) : -1;
 
-    if (total_lines == 0) {
-        for (int r = 0; r < visible_height; r++) {
-            printf("\033[%d;1H", r + 1);
-            if (r == 1) {
-                fputs("  \033[1;36mGathering system hardware, battery, DeviceTree, USB & network info (xnu_info)...\033[0m", stdout);
+    int w1 = avail_w, w2 = 0, w3 = 0;
+    if (num_cols == 3) {
+        w1 = (avail_w - 6) / 3;
+        w2 = (avail_w - 6) / 3;
+        w3 = avail_w - 6 - w1 - w2;
+    } else if (num_cols == 2) {
+        w1 = (avail_w >= 140) ? 62 : ((avail_w - 3) / 2);
+        w2 = avail_w - 3 - w1;
+    }
+
+    for (int r = 0; r < visible_height; r++) {
+        printf("\033[%d;1H", r + 1);
+
+        // Optional 6-column Left Peek Gutter
+        if (left_peek_w > 0) {
+            char lp_dim[LINE_BUFFER_LEN];
+            if (page == 0) {
+                char rsrc[LINE_BUFFER_LEN] = {0};
+                if (r < g_right_line_count) snprintf(rsrc, sizeof(rsrc), "%s", g_right_lines[r]);
+                pad_line_to_width(rsrc, sizeof(rsrc), dash_right_w);
+                get_slice_dimmed(rsrc, dash_right_w - 6, 6, lp_dim, sizeof(lp_dim));
+            } else {
+                char psrc[LINE_BUFFER_LEN] = {0};
+                if (r < pp_n) copy_info_slice(pp_p[r], pp_l[r], psrc, sizeof(psrc));
+                pad_info_col_line(psrc, sizeof(psrc), pp_col_w);
+                get_slice_dimmed(psrc, pp_col_w - 6, 6, lp_dim, sizeof(lp_dim));
             }
-            fputs("\033[K", stdout);
+            fputs(lp_dim, stdout);
+            fputs("\033[38;5;238m│\033[0m", stdout);
         }
-    } else if (num_cols == 3) {
-        int w1 = (avail_w - 6) / 3;
-        int w2 = (avail_w - 6) / 3;
-        int w3 = avail_w - 6 - w1 - w2;
-        for (int r = 0; r < visible_height; r++) {
+
+        // Main Info Content Area (width = avail_w)
+        if (total_lines == 0) {
+            char empty_line[LINE_BUFFER_LEN] = {0};
+            if (r == 1) {
+                snprintf(empty_line, sizeof(empty_line),
+                         "  \033[1;36mGathering system hardware, battery, DeviceTree, USB & network info (xnu_info)...\033[0m");
+            }
+            pad_line_to_width(empty_line, sizeof(empty_line), avail_w);
+            fputs(empty_line, stdout);
+        } else if (num_cols == 3) {
             int idx = g_info_scroll + r;
             char b1[LINE_BUFFER_LEN] = {0}, b2[LINE_BUFFER_LEN] = {0}, b3[LINE_BUFFER_LEN] = {0};
             if (idx < c1_n) copy_info_slice(c1_p[idx], c1_l[idx], b1, sizeof(b1));
@@ -4539,82 +4999,78 @@ static void render_info_screen(int cols, int rows) {
             pad_info_col_line(b1, sizeof(b1), w1);
             pad_info_col_line(b2, sizeof(b2), w2);
             pad_info_col_line(b3, sizeof(b3), w3);
-
-            printf("\033[%d;1H", r + 1);
             fputs(b1, stdout);
             fputs(" \033[38;5;238m│\033[0m ", stdout);
             fputs(b2, stdout);
             fputs(" \033[38;5;238m│\033[0m ", stdout);
             fputs(b3, stdout);
-            if (has_sb) {
-                bool on = (thumb_top >= 0 && r >= thumb_top && r <= thumb_bot);
-                fputs(on ? " \033[38;5;248m▐\033[0m" : "  ", stdout);
-            }
-            fputs("\033[K", stdout);
-        }
-    } else if (num_cols == 2) {
-        int w1 = (avail_w >= 150) ? 66 : ((avail_w - 3) / 2);
-        int w2 = avail_w - 3 - w1;
-        for (int r = 0; r < visible_height; r++) {
+        } else if (num_cols == 2) {
             int idx = g_info_scroll + r;
             char b1[LINE_BUFFER_LEN] = {0}, b2[LINE_BUFFER_LEN] = {0};
             if (idx < c1_n) copy_info_slice(c1_p[idx], c1_l[idx], b1, sizeof(b1));
             if (idx < r2_n) copy_info_slice(r2_p[idx], r2_l[idx], b2, sizeof(b2));
             pad_info_col_line(b1, sizeof(b1), w1);
             pad_info_col_line(b2, sizeof(b2), w2);
-
-            printf("\033[%d;1H", r + 1);
             fputs(b1, stdout);
             fputs(" \033[38;5;238m│\033[0m ", stdout);
             fputs(b2, stdout);
-            if (has_sb) {
-                bool on = (thumb_top >= 0 && r >= thumb_top && r <= thumb_bot);
-                fputs(on ? " \033[38;5;248m▐\033[0m" : "  ", stdout);
-            }
-            fputs("\033[K", stdout);
-        }
-    } else {
-        for (int r = 0; r < visible_height; r++) {
+        } else {
             int idx = g_info_scroll + r;
             char line[LINE_BUFFER_LEN] = {0};
             if (idx < r2_n) copy_info_slice(r2_p[idx], r2_l[idx], line, sizeof(line));
             pad_info_col_line(line, sizeof(line), avail_w);
-
-            printf("\033[%d;1H", r + 1);
             fputs(line, stdout);
-            if (has_sb) {
-                bool on = (thumb_top >= 0 && r >= thumb_top && r <= thumb_bot);
-                fputs(on ? " \033[38;5;248m▐\033[0m" : "  ", stdout);
-            }
-            fputs("\033[K", stdout);
         }
+
+        if (has_sb) {
+            bool on = (thumb_top >= 0 && r >= thumb_top && r <= thumb_bot);
+            fputs(on ? " \033[38;5;248m▐\033[0m" : "  ", stdout);
+        }
+
+        // Optional 6-column Right Peek Gutter (only on Info 1/2 -> 2/2)
+        if (right_peek_w > 0) {
+            char rsrc[LINE_BUFFER_LEN] = {0};
+            if (r < pn_n) copy_info_slice(pn_p[r], pn_l[r], rsrc, sizeof(rsrc));
+            char rp_dim[LINE_BUFFER_LEN];
+            get_slice_dimmed(rsrc, 0, 6, rp_dim, sizeof(rp_dim));
+            fputs("\033[38;5;238m│\033[0m", stdout);
+            fputs(rp_dim, stdout);
+        }
+
+        fputs("\033[K", stdout);
     }
 
-    char left_bar[512];
-    if (has_sb) {
-        snprintf(left_bar, sizeof(left_bar),
-                 "\033[1;36m  ℹ️  XNU_INFO%s (%d-%d/%d) \033[38;5;255m[i/Esc] Return | [</>] Page | [↑/↓/PgUp/PgDn/Wheel] Scroll | [r] Refresh | [q] Quit",
-                 loading ? " (loading...)" : "",
-                 g_info_scroll + 1, g_info_scroll + visible_height, total_lines);
-    } else {
-        snprintf(left_bar, sizeof(left_bar),
-                 "\033[1;36m  ℹ️  XNU_INFO%s \033[38;5;255m[i/Esc] Return | [</>] Page | [↑/↓/Wheel] Scroll | [r] Refresh | [q] Quit",
-                 loading ? " (loading...)" : ":");
-    }
-    char right_badge[64];
-    snprintf(right_badge, sizeof(right_badge), "\033[1;36m< %d/2 > \033[0m", page + 1);
-    int lw = term_display_width(left_bar);
-    int rw = term_display_width(right_badge);
-    int gap = cols - lw - rw;
-    if (gap < 1) gap = 1;
+    if (g_show_statusline) {
+        char left_bar[512];
+        if (has_sb) {
+            snprintf(left_bar, sizeof(left_bar),
+                     "\033[1;36m  ℹ️  XNU_INFO (%d/2)%s (%d-%d/%d) \033[38;5;255m[←/→] Carousel | [↑/↓/Wheel/Drag] Scroll | [r] Refresh | [i/Esc] Dashboard | [q] Quit",
+                     page + 1, loading ? " (loading...)" : "",
+                     g_info_scroll + 1, g_info_scroll + visible_height, total_lines);
+        } else {
+            snprintf(left_bar, sizeof(left_bar),
+                     "\033[1;36m  ℹ️  XNU_INFO (%d/2)%s \033[38;5;255m[←/→] Carousel | [↑/↓/Wheel] Scroll | [r] Refresh | [i/Esc] Dashboard | [q] Quit",
+                     page + 1, loading ? " (loading...)" : ":");
+        }
+        char right_badge[96];
+        if (page == 0) {
+            snprintf(right_badge, sizeof(right_badge), "\033[1;36m[◀ DASH | 1/2 | 2/2 ▶] \033[0m");
+        } else {
+            snprintf(right_badge, sizeof(right_badge), "\033[1;36m[◀ 1/2 | 2/2] \033[0m");
+        }
+        int lw = term_display_width(left_bar);
+        int rw = term_display_width(right_badge);
+        int gap = cols - lw - rw;
+        if (gap < 1) gap = 1;
 
-    printf("\033[%d;1H", rows);
-    fputs("\x1b[48;5;235m\x1b[1m", stdout);
-    fputs(left_bar, stdout);
-    for (int i = 0; i < gap; i++) putchar(' ');
-    fputs("\x1b[48;5;235m", stdout);
-    fputs(right_badge, stdout);
-    fputs("\x1b[K\x1b[0m", stdout);
+        printf("\033[%d;1H", rows);
+        fputs("\x1b[48;5;235m\x1b[1m", stdout);
+        fputs(left_bar, stdout);
+        for (int i = 0; i < gap; i++) putchar(' ');
+        fputs("\x1b[48;5;235m", stdout);
+        fputs(right_badge, stdout);
+        fputs("\x1b[K\x1b[0m", stdout);
+    }
     fflush(stdout);
 }
 
@@ -4709,6 +5165,76 @@ static double get_time_sec(void) {
     return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
 }
 
+static void cycle_refresh_rate(int dir) {
+    static const double kRates[4] = { 0.5, 1.0, 2.0, 5.0 };
+    int best = 2;
+    double best_diff = 999.0;
+    for (int i = 0; i < 4; i++) {
+        double d = fabs(g_interval - kRates[i]);
+        if (d < best_diff) {
+            best_diff = d;
+            best = i;
+        }
+    }
+    best = (best + (dir >= 0 ? 1 : 3)) % 4;
+    g_interval = kRates[best];
+}
+
+static void activate_menu_item(int item, int dir) {
+    if (item == 0) {
+        g_persist_settings = !g_persist_settings;
+        save_xnutop_config();
+    } else if (item == 1) {
+        g_edge_fade_enabled = !g_edge_fade_enabled;
+        netmon_set_fade_enabled(g_edge_fade_enabled);
+        bluetooth_set_fade_enabled(g_edge_fade_enabled);
+        save_xnutop_config_if_persisted();
+    } else if (item == 2) {
+        g_edge_peek_enabled = !g_edge_peek_enabled;
+        g_need_render = 1;
+        save_xnutop_config_if_persisted();
+    } else if (item == 3) {
+        g_proc_group_mode = !g_proc_group_mode;
+        g_proc_selected = 0;
+        g_proc_scroll = 0;
+        g_proc_follow_sel = true;
+        apply_process_filter();
+        netmon_set_grouping(g_proc_group_mode);
+        g_net_proc_scroll = 0;
+        g_net_follow_sel = true;
+        save_xnutop_config_if_persisted();
+    } else if (item == 4) {
+        cycle_refresh_rate(dir);
+        save_xnutop_config_if_persisted();
+    } else if (item == 5) {
+        g_running = 0;
+    }
+}
+
+static const char *get_active_filter_text(SectionIndex sec) {
+    if (sec == SEC_NET_PROC) return netmon_get_filter();
+    if (sec == SEC_BT_DEVICES) return bluetooth_get_filter();
+    return g_search_query;
+}
+
+static void apply_active_filter_text(SectionIndex sec, const char *q) {
+    if (sec == SEC_NET_PROC) {
+        netmon_set_filter(q);
+        g_net_proc_scroll = 0;
+        g_net_follow_sel = true;
+    } else if (sec == SEC_BT_DEVICES) {
+        bluetooth_set_filter(q);
+        g_bt_scroll = 0;
+        g_bt_follow_sel = true;
+    } else {
+        snprintf(g_search_query, sizeof(g_search_query), "%s", q ? q : "");
+        g_proc_selected = 0;
+        g_proc_scroll = 0;
+        g_proc_follow_sel = true;
+        apply_process_filter();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -4718,6 +5244,7 @@ int main(int argc, char **argv) {
             setlocale(LC_CTYPE, "en_US.UTF-8");
         }
         if (parse_args(argc, argv) != 0) return 1;
+        g_proc_start_time = get_time_sec();
         ensure_mac_cache_dir();
         load_xnutop_config();
 
@@ -4820,18 +5347,26 @@ int main(int argc, char **argv) {
                 netmon_poll();
             }
 
-            if (need_redraw || g_need_render) {
+            if (need_redraw || g_need_render || g_soft_render) {
                 if (g_need_render) {
                     g_need_render = 0;
+                    g_soft_render = 0;
                     fputs("\033[2J", stdout);
+                } else {
+                    g_soft_render = 0;
                 }
                 need_redraw = false;
 
-                if (g_show_info) {
-                    render_info_screen(cols, rows);
+                if (g_workspace_page > 0) {
+                    render_info_screen(cols, rows,
+                                       vols, volCount, first ? NULL : prevVols, prevVolCount,
+                                       &currMem, first ? NULL : &prevMem, &cg);
                 } else {
                     render_all(vols, volCount, first ? NULL : prevVols, prevVolCount,
                                &currMem, first ? NULL : &prevMem, &cg, cols, rows);
+                }
+                if (first && !g_once && !g_info_prewarmed) {
+                    start_info_collection();
                 }
                 first = false;
             }
@@ -4856,25 +5391,27 @@ int main(int argc, char **argv) {
                     if (read(STDIN_FILENO, &ch, 1) == 1) {
                         need_redraw = true;
 
-                        // Handle Info screen (xnu_info) mode
-                        if (g_show_info) {
+                        // Handle Info screen (xnu_info 3-page carousel: workspace_page 1 & 2)
+                        if (g_workspace_page > 0) {
                             if (ch == 'q' || ch == 'Q' || ch == 3) {
                                 g_running = 0;
                             } else if (ch == 'i' || ch == 'I') {
-                                g_show_info = false;
+                                g_workspace_page = 0;
+                                g_drag_target = DRAG_NONE;
                                 g_need_render = 1;
                             } else if (ch == 'r' || ch == 'R') {
                                 start_info_collection();
                             } else if (ch == '<' || ch == ',') {
-                                if (g_info_page > 0) {
-                                    g_info_page--;
-                                    g_info_scroll = 0;
-                                    g_need_render = 1;
-                                }
+                                g_workspace_page--;
+                                if (g_workspace_page < 0) g_workspace_page = 0;
+                                g_info_scroll = 0;
+                                g_drag_target = DRAG_NONE;
+                                g_need_render = 1;
                             } else if (ch == '>' || ch == '.') {
-                                if (g_info_page < 1) {
-                                    g_info_page++;
+                                if (g_workspace_page < 2) {
+                                    g_workspace_page++;
                                     g_info_scroll = 0;
+                                    g_drag_target = DRAG_NONE;
                                     g_need_render = 1;
                                 }
                             } else if (ch == 27) {
@@ -4890,9 +5427,18 @@ int main(int argc, char **argv) {
                                         } else if (seq[0] == '[' && seq[1] == 'B') {
                                             if (g_info_scroll < max_s) g_info_scroll++;
                                         } else if (seq[0] == '[' && seq[1] == 'D') {
-                                            if (g_info_page > 0) { g_info_page--; g_info_scroll = 0; g_need_render = 1; }
+                                            g_workspace_page--;
+                                            if (g_workspace_page < 0) g_workspace_page = 0;
+                                            g_info_scroll = 0;
+                                            g_drag_target = DRAG_NONE;
+                                            g_need_render = 1;
                                         } else if (seq[0] == '[' && seq[1] == 'C') {
-                                            if (g_info_page < 1) { g_info_page++; g_info_scroll = 0; g_need_render = 1; }
+                                            if (g_workspace_page < 2) {
+                                                g_workspace_page++;
+                                                g_info_scroll = 0;
+                                                g_drag_target = DRAG_NONE;
+                                                g_need_render = 1;
+                                            }
                                         } else if (seq[0] == '[' && seq[1] == '5' && seq[2] == '~') {
                                             g_info_scroll -= g_info_visible_lines;
                                             if (g_info_scroll < 0) g_info_scroll = 0;
@@ -4906,19 +5452,52 @@ int main(int argc, char **argv) {
                                         } else if (seq[0] == '[' && seq[1] == '<') {
                                             int btn = 0, px = 0, py = 0;
                                             char mode = 0;
-                                            if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M') {
-                                                if (btn == 64 && g_info_scroll > 0) {
-                                                    g_info_scroll -= 3;
-                                                    if (g_info_scroll < 0) g_info_scroll = 0;
-                                                } else if (btn == 65) {
-                                                    g_info_scroll += 3;
-                                                    if (g_info_scroll > max_s) g_info_scroll = max_s;
+                                            if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4) {
+                                                if (mode == 'm') {
+                                                    g_drag_target = DRAG_NONE;
+                                                } else if (mode == 'M') {
+                                                    if (btn == 64 && g_info_scroll > 0) {
+                                                        g_info_scroll -= 3;
+                                                        if (g_info_scroll < 0) g_info_scroll = 0;
+                                                    } else if (btn == 65) {
+                                                        g_info_scroll += 3;
+                                                        if (g_info_scroll > max_s) g_info_scroll = max_s;
+                                                    } else if (btn == 0) {
+                                                        if (g_info_left_peek_w > 0 && px <= g_info_left_peek_w) {
+                                                            g_workspace_page--;
+                                                            if (g_workspace_page < 0) g_workspace_page = 0;
+                                                            g_info_scroll = 0;
+                                                            g_drag_target = DRAG_NONE;
+                                                            g_need_render = 1;
+                                                        } else if (g_info_right_peek_w > 0 && px > cols - g_info_right_peek_w) {
+                                                            if (g_workspace_page < 2) {
+                                                                g_workspace_page++;
+                                                                g_info_scroll = 0;
+                                                                g_drag_target = DRAG_NONE;
+                                                                g_need_render = 1;
+                                                            }
+                                                        } else if (g_info_sb_col > 0 && px >= g_info_sb_col - 1 && px <= g_info_sb_col &&
+                                                                   g_info_visible_lines > 1 && max_s > 0) {
+                                                            g_drag_target = DRAG_INFO;
+                                                            int row_y = py - 1;
+                                                            if (row_y < 0) row_y = 0;
+                                                            if (row_y >= g_info_visible_lines) row_y = g_info_visible_lines - 1;
+                                                            g_info_scroll = (row_y * max_s) / (g_info_visible_lines - 1);
+                                                        }
+                                                    } else if (btn == 32 && g_drag_target == DRAG_INFO &&
+                                                               g_info_visible_lines > 1 && max_s > 0) {
+                                                        int row_y = py - 1;
+                                                        if (row_y < 0) row_y = 0;
+                                                        if (row_y >= g_info_visible_lines) row_y = g_info_visible_lines - 1;
+                                                        g_info_scroll = (row_y * max_s) / (g_info_visible_lines - 1);
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 } else {
-                                    g_show_info = false;
+                                    g_workspace_page = 0;
+                                    g_drag_target = DRAG_NONE;
                                     g_need_render = 1;
                                 }
                             }
@@ -4930,14 +5509,9 @@ int main(int argc, char **argv) {
                             if (ch == 'q' || ch == 'Q' || ch == 3) {
                                 g_running = 0;
                             } else if (ch == '\t') {
-                                g_menu_selected = (g_menu_selected == 0) ? 1 : 0;
+                                g_menu_selected = (g_menu_selected + 1) % MENU_ITEM_COUNT;
                             } else if (ch == '\n' || ch == '\r' || ch == ' ') {
-                                if (g_menu_selected == 0) {
-                                    g_persist_settings = !g_persist_settings;
-                                    save_xnutop_config();
-                                } else {
-                                    g_running = 0;
-                                }
+                                activate_menu_item(g_menu_selected, +1);
                             } else if (ch == 27) {
                                 struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
                                 if (poll(&pfd2, 1, 25) > 0) {
@@ -4945,24 +5519,41 @@ int main(int argc, char **argv) {
                                     int n = (int)read(STDIN_FILENO, seq, sizeof(seq) - 1);
                                     if (n > 0) {
                                         seq[n] = '\0';
-                                        if ((seq[0] == '[' && (seq[1] == 'A' || seq[1] == 'B' || seq[1] == 'Z'))) {
-                                            g_menu_selected = (g_menu_selected == 0) ? 1 : 0;
+                                        if (seq[0] == '[' && (seq[1] == 'A' || seq[1] == 'Z')) {
+                                            g_menu_selected = (g_menu_selected + MENU_ITEM_COUNT - 1) % MENU_ITEM_COUNT;
+                                        } else if (seq[0] == '[' && seq[1] == 'B') {
+                                            g_menu_selected = (g_menu_selected + 1) % MENU_ITEM_COUNT;
+                                        } else if (seq[0] == '[' && seq[1] == 'C') {
+                                            if (g_menu_selected == 4) activate_menu_item(4, +1);
+                                        } else if (seq[0] == '[' && seq[1] == 'D') {
+                                            if (g_menu_selected == 4) activate_menu_item(4, -1);
                                         } else if (seq[0] == '[' && seq[1] == '<') {
                                             int btn = 0, px = 0, py = 0;
                                             char mode = 0;
                                             if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M' && btn == 0) {
                                                 int bx0 = g_menu_last_pad_x + 1;
                                                 int bx1 = g_menu_last_pad_x + g_menu_last_box_w;
-                                                int b0_top = g_menu_last_pad_y + g_menu_btn0_rel_y + 1;
-                                                int b1_top = g_menu_last_pad_y + g_menu_btn1_rel_y + 1;
-                                                if (px >= bx0 && px <= bx1 && py >= b0_top && py <= b0_top + 2) {
-                                                    g_menu_selected = 0;
-                                                    g_persist_settings = !g_persist_settings;
-                                                    save_xnutop_config();
-                                                } else if (px >= bx0 && px <= bx1 && py >= b1_top && py <= b1_top + 2) {
-                                                    g_menu_selected = 1;
-                                                    g_running = 0;
-                                                } else if (px < bx0 || px > bx1 || py < g_menu_last_pad_y + 1) {
+                                                bool handled = false;
+                                                if (px >= bx0 && px <= bx1) {
+                                                    for (int i = 0; i < 5; i++) {
+                                                        int iy = g_menu_last_pad_y + g_menu_item_rel_y[i] + 1;
+                                                        if (py == iy) {
+                                                            g_menu_selected = i;
+                                                            activate_menu_item(i, +1);
+                                                            handled = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if (!handled) {
+                                                        int qtop = g_menu_last_pad_y + g_menu_item_rel_y[5] + 1;
+                                                        if (py >= qtop && py <= qtop + 2) {
+                                                            g_menu_selected = 5;
+                                                            activate_menu_item(5, +1);
+                                                            handled = true;
+                                                        }
+                                                    }
+                                                }
+                                                if (!handled && (px < bx0 || px > bx1 || py < g_menu_last_pad_y + 1)) {
                                                     g_menu_active = false;
                                                 }
                                             }
@@ -5196,20 +5787,19 @@ int main(int argc, char **argv) {
                             continue;
                         }
 
-                        // Handle PROC incremental search typing mode
+                        // Handle universal incremental search typing mode (PROC / NET_PROC / BLUETOOTH)
                         if (g_proc_search_mode) {
                             if (ch == 3) {
                                 g_running = 0;
                             } else if (ch == '\n' || ch == '\r') {
                                 g_proc_search_mode = false;
                             } else if (ch == 127 || ch == 8) {
-                                size_t sl = strlen(g_search_query);
+                                char tmp[64];
+                                snprintf(tmp, sizeof(tmp), "%s", get_active_filter_text(g_search_target_sec));
+                                size_t sl = strlen(tmp);
                                 if (sl > 0) {
-                                    g_search_query[sl - 1] = '\0';
-                                    g_proc_selected = 0;
-                                    g_proc_scroll = 0;
-                                    g_proc_follow_sel = true;
-                                    apply_process_filter();
+                                    tmp[sl - 1] = '\0';
+                                    apply_active_filter_text(g_search_target_sec, tmp);
                                 }
                             } else if (ch == 27) {
                                 struct pollfd pfd2 = { STDIN_FILENO, POLLIN, 0 };
@@ -5219,29 +5809,41 @@ int main(int argc, char **argv) {
                                     if (n > 0) {
                                         seq[n] = '\0';
                                         if (seq[0] == '[' && seq[1] == 'A') {
-                                            g_proc_follow_sel = true;
-                                            if (g_proc_selected > 0) g_proc_selected--;
+                                            if (g_search_target_sec == SEC_PROC) {
+                                                g_proc_follow_sel = true;
+                                                if (g_proc_selected > 0) g_proc_selected--;
+                                            } else if (g_search_target_sec == SEC_NET_PROC) {
+                                                g_net_follow_sel = true;
+                                                netmon_select_prev();
+                                            } else if (g_search_target_sec == SEC_BT_DEVICES) {
+                                                g_bt_follow_sel = true;
+                                                bluetooth_select_prev();
+                                            }
                                         } else if (seq[0] == '[' && seq[1] == 'B') {
-                                            g_proc_follow_sel = true;
-                                            if (g_proc_selected < g_filtered_count - 1) g_proc_selected++;
+                                            if (g_search_target_sec == SEC_PROC) {
+                                                g_proc_follow_sel = true;
+                                                if (g_proc_selected < g_filtered_count - 1) g_proc_selected++;
+                                            } else if (g_search_target_sec == SEC_NET_PROC) {
+                                                g_net_follow_sel = true;
+                                                netmon_select_next();
+                                            } else if (g_search_target_sec == SEC_BT_DEVICES) {
+                                                g_bt_follow_sel = true;
+                                                bluetooth_select_next();
+                                            }
                                         }
                                     }
                                 } else {
                                     g_proc_search_mode = false;
-                                    g_search_query[0] = '\0';
-                                    g_proc_selected = 0;
-                                    g_proc_scroll = 0;
-                                    apply_process_filter();
+                                    apply_active_filter_text(g_search_target_sec, "");
                                 }
                             } else if (ch >= 32 && ch < 127) {
-                                size_t sl = strlen(g_search_query);
-                                if (sl + 1 < sizeof(g_search_query)) {
-                                    g_search_query[sl] = ch;
-                                    g_search_query[sl + 1] = '\0';
-                                    g_proc_selected = 0;
-                                    g_proc_scroll = 0;
-                                    g_proc_follow_sel = true;
-                                    apply_process_filter();
+                                char tmp[64];
+                                snprintf(tmp, sizeof(tmp), "%s", get_active_filter_text(g_search_target_sec));
+                                size_t sl = strlen(tmp);
+                                if (sl + 1 < sizeof(tmp)) {
+                                    tmp[sl] = ch;
+                                    tmp[sl + 1] = '\0';
+                                    apply_active_filter_text(g_search_target_sec, tmp);
                                 }
                             }
                             continue;
@@ -5251,22 +5853,43 @@ int main(int argc, char **argv) {
                             g_running = 0;
                         } else if (ch == '\t') { // Tab
                             g_current_section = next_visible_section(g_current_section);
-                        } else if (ch == '/') { // Start PROC search
-                            g_current_section = SEC_PROC;
+                        } else if (ch == '/') { // Start universal filter on focused table (or jump to PROC)
+                            if (g_current_section != SEC_PROC &&
+                                g_current_section != SEC_NET_PROC &&
+                                g_current_section != SEC_BT_DEVICES) {
+                                g_current_section = SEC_PROC;
+                            }
+                            g_search_target_sec = g_current_section;
                             g_proc_search_mode = true;
-                            g_proc_follow_sel = true;
                         } else if (ch == 'k' || ch == 'K') { // Kill -9 selected PROC
                             if (g_current_section == SEC_PROC && g_filtered_count > 0 &&
-                                g_proc_selected >= 0 && g_proc_selected < g_filtered_count) {
+                                g_proc_selected >= 0 && g_proc_selected < g_filtered_count &&
+                                g_filtered_procs[g_proc_selected].pid > 0) {
                                 g_kill_target_pid = g_filtered_procs[g_proc_selected].pid;
                                 snprintf(g_kill_target_name, sizeof(g_kill_target_name), "%s", g_filtered_procs[g_proc_selected].name);
                                 g_kill_error[0] = '\0';
                                 g_kill_confirm_active = true;
                             }
-                        } else if (ch == 'i' || ch == 'I') { // Toggle xnu_info Info view
-                            g_show_info = true;
+                        } else if (ch == 'i' || ch == 'I') { // Jump to Info 1/2 in carousel
+                            if (!g_info_prewarmed) start_info_collection();
+                            g_workspace_page = 1;
+                            g_info_scroll = 0;
+                            g_drag_target = DRAG_NONE;
                             g_need_render = 1;
-                            start_info_collection();
+                        } else if (ch == '>') { // Step right into Info carousel
+                            if (!g_zoomed) {
+                                if (!g_info_prewarmed) start_info_collection();
+                                g_workspace_page = 1;
+                                g_info_scroll = 0;
+                                g_drag_target = DRAG_NONE;
+                                g_need_render = 1;
+                            }
+                        } else if (ch == '[') { // Previous network interface
+                            netmon_prev_interface();
+                            save_xnutop_config_if_persisted();
+                        } else if (ch == ']') { // Next network interface
+                            netmon_next_interface();
+                            save_xnutop_config_if_persisted();
                         } else if (ch == 's' || ch == 'S') { // Cycle Sort
                             if (g_current_section == SEC_PROC) {
                                 g_proc_sort_col = (g_proc_sort_col + 1) % 4;
@@ -5384,21 +6007,52 @@ int main(int argc, char **argv) {
                                 g_zoom_section = g_current_section;
                                 g_need_render = 1;
                             }
-                        } else if (ch == 'g' || ch == 'G') { // Toggle network chart
-                            netmon_toggle_chart();
-                            save_xnutop_config_if_persisted();
-                        } else if (ch == '\n' || ch == '\r' || ch == ' ') {
-                            if (g_current_section == SEC_PROC && (ch == '\n' || ch == '\r') &&
+                        } else if (ch == 'g' || ch == 'G') { // Contextual: group helpers (PROC/NET), BT sparkline, or net chart
+                            if (g_current_section == SEC_PROC) {
+                                g_proc_group_mode = !g_proc_group_mode;
+                                g_proc_selected = 0;
+                                g_proc_scroll = 0;
+                                g_proc_follow_sel = true;
+                                apply_process_filter();
+                                save_xnutop_config_if_persisted();
+                            } else if (g_current_section == SEC_NET_PROC) {
+                                netmon_toggle_grouping();
+                                g_net_proc_scroll = 0;
+                                g_net_follow_sel = true;
+                                save_xnutop_config_if_persisted();
+                            } else if (g_current_section == SEC_BT_DEVICES) {
+                                bluetooth_toggle_sparkline();
+                                save_xnutop_config_if_persisted();
+                            } else {
+                                netmon_toggle_chart();
+                                save_xnutop_config_if_persisted();
+                            }
+                        } else if (ch == ' ') { // Expand / collapse selected process group
+                            if (g_current_section == SEC_PROC && g_proc_group_mode) {
+                                toggle_proc_selected_group_expand();
+                            } else if (g_current_section == SEC_NET_PROC && netmon_is_grouping()) {
+                                netmon_toggle_selected_group_expand();
+                            }
+                        } else if (ch == '\n' || ch == '\r') {
+                            if (g_current_section == SEC_PROC &&
                                 g_filtered_count > 0 && g_proc_selected >= 0 && g_proc_selected < g_filtered_count) {
-                                open_proc_detail(&g_filtered_procs[g_proc_selected], currMem.total);
-                                last_detail_poll = now;
-                                last_detail_ps_poll = now;
-                            } else if (g_current_section == SEC_NET_PROC && (ch == '\n' || ch == '\r')) {
-                                NetProcessRecord sel_np;
-                                if (netmon_get_selected_proc(&sel_np)) {
-                                    open_net_detail(&sel_np);
+                                if (g_filtered_procs[g_proc_selected].pid <= 0) {
+                                    toggle_proc_selected_group_expand();
+                                } else {
+                                    open_proc_detail(&g_filtered_procs[g_proc_selected], currMem.total);
+                                    last_detail_poll = now;
+                                    last_detail_ps_poll = now;
                                 }
-                            } else if (g_current_section == SEC_BT_DEVICES && (ch == '\n' || ch == '\r')) {
+                            } else if (g_current_section == SEC_NET_PROC) {
+                                if (netmon_is_selected_group_parent()) {
+                                    netmon_toggle_selected_group_expand();
+                                } else {
+                                    NetProcessRecord sel_np;
+                                    if (netmon_get_selected_proc(&sel_np)) {
+                                        open_net_detail(&sel_np);
+                                    }
+                                }
+                            } else if (g_current_section == SEC_BT_DEVICES) {
                                 BtDeviceRecord sel_bt;
                                 if (bluetooth_get_selected_device(&sel_bt)) {
                                     open_bt_detail(&sel_bt);
@@ -5437,26 +6091,33 @@ int main(int argc, char **argv) {
                                             g_bt_follow_sel = true;
                                             bluetooth_select_next();
                                         }
-                                    } else if (seq[0] == '[' && seq[1] == 'C') { // Right arrow
-                                        if (g_current_section == SEC_NET_CHART) {
-                                            netmon_next_interface();
-                                            save_xnutop_config_if_persisted();
-                                        } else if (g_current_section < SEC_PROC) {
-                                            g_current_section = SEC_PROC;
+                                    } else if (seq[0] == '[' && seq[1] == 'C') { // Right arrow (Option A carousel)
+                                        if (!g_zoomed) {
+                                            if (g_current_section < SEC_PROC) {
+                                                g_current_section = SEC_PROC;
+                                            } else {
+                                                if (!g_info_prewarmed) start_info_collection();
+                                                g_workspace_page = 1;
+                                                g_info_scroll = 0;
+                                                g_drag_target = DRAG_NONE;
+                                                g_need_render = 1;
+                                            }
                                         }
-                                    } else if (seq[0] == '[' && seq[1] == 'D') { // Left arrow
-                                        if (g_current_section == SEC_NET_CHART) {
-                                            netmon_prev_interface();
-                                            save_xnutop_config_if_persisted();
-                                        } else if (g_current_section >= SEC_PROC) {
+                                    } else if (seq[0] == '[' && seq[1] == 'D') { // Left arrow (Option A)
+                                        if (!g_zoomed && g_current_section >= SEC_PROC) {
                                             g_current_section = SEC_CPU_CORES;
                                         }
                                     } else if (seq[0] == '[' && seq[1] == '<') { // SGR Mouse
                                         int btn = 0, px = 0, py = 0;
                                         char mode = 0;
-                                        if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4 && mode == 'M') {
-                                            int cur_left_w = (cols >= 180) ? 82 : 80;
-                                            if (btn == 64 || btn == 65) {
+                                        if (sscanf(seq + 2, "%d;%d;%d%c", &btn, &px, &py, &mode) == 4) {
+                                            int cur_left_w = g_last_left_w;
+                                            int cur_right_w = g_last_right_w;
+                                            int cur_peek_r = g_last_right_peek;
+                                            int right_sb_max = cols - cur_peek_r;
+                                            if (mode == 'm') {
+                                                g_drag_target = DRAG_NONE;
+                                            } else if (mode == 'M' && (btn == 64 || btn == 65)) {
                                                 // Mouse wheel scroll up (-3) / down (+3)
                                                 int delta = (btn == 64) ? -3 : 3;
                                                 if (g_zoomed) {
@@ -5528,19 +6189,42 @@ int main(int argc, char **argv) {
                                                         if (g_net_proc_scroll > max_s) g_net_proc_scroll = max_s;
                                                     }
                                                 }
-                                            } else if (btn == 0) {
-                                                if (g_zoomed) {
+                                            } else if (mode == 'M' && btn == 0) {
+                                                if (!g_zoomed && cur_peek_r > 0 && px >= cols - 6) {
+                                                    if (!g_info_prewarmed) start_info_collection();
+                                                    g_workspace_page = 1;
+                                                    g_info_scroll = 0;
+                                                    g_drag_target = DRAG_NONE;
+                                                    g_need_render = 1;
+                                                } else if (g_zoomed) {
                                                     if (g_zoom_section == SEC_PROC) {
                                                         int row_idx = py - 4;
-                                                        if (row_idx >= 0 && g_proc_scroll + row_idx < g_filtered_count) {
-                                                            g_proc_follow_sel = true;
-                                                            g_proc_selected = g_proc_scroll + row_idx;
+                                                        if (row_idx >= 0) {
+                                                            if (px >= cols - 1 && g_last_proc_avail > 1) {
+                                                                int max_s = (g_filtered_count > g_last_proc_avail) ? (g_filtered_count - g_last_proc_avail) : 0;
+                                                                g_drag_target = DRAG_PROC;
+                                                                g_proc_follow_sel = false;
+                                                                g_proc_scroll = (row_idx * max_s) / (g_last_proc_avail - 1);
+                                                                if (g_proc_scroll > max_s) g_proc_scroll = max_s;
+                                                            } else if (g_proc_scroll + row_idx < g_filtered_count) {
+                                                                g_proc_follow_sel = true;
+                                                                g_proc_selected = g_proc_scroll + row_idx;
+                                                            }
                                                         }
                                                     } else if (g_zoom_section == SEC_NET_PROC) {
                                                         int row_idx = py - 4;
                                                         if (row_idx >= 0) {
-                                                            g_net_follow_sel = true;
-                                                            netmon_select_index(g_net_proc_scroll + row_idx);
+                                                            if (px >= cols - 1 && g_last_net_visible > 1) {
+                                                                int tot = netmon_get_proc_count();
+                                                                int max_s = (tot > g_last_net_visible) ? (tot - g_last_net_visible) : 0;
+                                                                g_drag_target = DRAG_NET_PROC;
+                                                                g_net_follow_sel = false;
+                                                                g_net_proc_scroll = (row_idx * max_s) / (g_last_net_visible - 1);
+                                                                if (g_net_proc_scroll > max_s) g_net_proc_scroll = max_s;
+                                                            } else {
+                                                                g_net_follow_sel = true;
+                                                                netmon_select_index(g_net_proc_scroll + row_idx);
+                                                            }
                                                         }
                                                     } else if (g_zoom_section == SEC_BT_DEVICES) {
                                                         if (py == 2) {
@@ -5552,8 +6236,17 @@ int main(int argc, char **argv) {
                                                         } else {
                                                             int row_idx = py - 4;
                                                             if (row_idx >= 0) {
-                                                                g_bt_follow_sel = true;
-                                                                bluetooth_select_index(g_bt_scroll + row_idx);
+                                                                if (px >= cols - 1 && g_last_bt_visible > 1) {
+                                                                    int tot = bluetooth_get_count();
+                                                                    int max_s = (tot > g_last_bt_visible) ? (tot - g_last_bt_visible) : 0;
+                                                                    g_drag_target = DRAG_BT;
+                                                                    g_bt_follow_sel = false;
+                                                                    g_bt_scroll = (row_idx * max_s) / (g_last_bt_visible - 1);
+                                                                    if (g_bt_scroll > max_s) g_bt_scroll = max_s;
+                                                                } else {
+                                                                    g_bt_follow_sel = true;
+                                                                    bluetooth_select_index(g_bt_scroll + row_idx);
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -5563,7 +6256,7 @@ int main(int argc, char **argv) {
                                                         g_current_section = SEC_PROC;
                                                         int proc_hdr_row = g_sec_start[SEC_PROC] - g_view_scroll + 2;
                                                         if (py == proc_hdr_row) {
-                                                            int right_w = cols - (cur_left_w + 3);
+                                                            int right_w = cur_right_w;
                                                             int rx = px - (cur_left_w + 3);
                                                             int pid_col_w = 6, cpu_col_w = 7, mem_col_w = 7, bytes_col_w = 11;
                                                             int name_col_w = right_w - (2 + pid_col_w + 1 + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w + 2);
@@ -5591,8 +6284,9 @@ int main(int argc, char **argv) {
                                                         } else {
                                                             int row_idx = py - (g_sec_start[SEC_PROC] - g_view_scroll + 4);
                                                             if (row_idx >= 0) {
-                                                                if (px >= cols - 1 && g_last_proc_avail > 1) {
+                                                                if (px >= right_sb_max - 1 && px <= right_sb_max && g_last_proc_avail > 1) {
                                                                     int max_s = (g_filtered_count > g_last_proc_avail) ? (g_filtered_count - g_last_proc_avail) : 0;
+                                                                    g_drag_target = DRAG_PROC;
                                                                     g_proc_follow_sel = false;
                                                                     g_proc_scroll = (row_idx * max_s) / (g_last_proc_avail - 1);
                                                                     if (g_proc_scroll > max_s) g_proc_scroll = max_s;
@@ -5609,7 +6303,7 @@ int main(int argc, char **argv) {
                                                             int rx = px - (cur_left_w + 3);
                                                             int pid_w = 6, conn_w = 4, down_w = 10, up_w = 10, rx_w = 8, tx_w = 8, meter_w = 8;
                                                             int fixed = 2 + pid_w + 1 + 1 + conn_w + 1 + down_w + 1 + up_w + 1 + rx_w + 1 + tx_w + 2 + meter_w + 2;
-                                                            int right_w = cols - (cur_left_w + 3);
+                                                            int right_w = cur_right_w;
                                                             int name_w = right_w - fixed;
                                                             if (name_w < 14) name_w = 14;
 
@@ -5647,9 +6341,10 @@ int main(int argc, char **argv) {
                                                         } else {
                                                             int row_idx = py - (g_sec_start[SEC_NET_PROC] - g_view_scroll + 4);
                                                             if (row_idx >= 0) {
-                                                                if (px >= cols - 1 && g_last_net_visible > 1) {
+                                                                if (px >= right_sb_max - 1 && px <= right_sb_max && g_last_net_visible > 1) {
                                                                     int tot = netmon_get_proc_count();
                                                                     int max_s = (tot > g_last_net_visible) ? (tot - g_last_net_visible) : 0;
+                                                                    g_drag_target = DRAG_NET_PROC;
                                                                     g_net_follow_sel = false;
                                                                     g_net_proc_scroll = (row_idx * max_s) / (g_last_net_visible - 1);
                                                                     if (g_net_proc_scroll > max_s) g_net_proc_scroll = max_s;
@@ -5693,6 +6388,7 @@ int main(int argc, char **argv) {
                                                                 if (px >= cur_left_w - 1 && g_last_bt_visible > 1) {
                                                                     int tot = bluetooth_get_count();
                                                                     int max_s = (tot > g_last_bt_visible) ? (tot - g_last_bt_visible) : 0;
+                                                                    g_drag_target = DRAG_BT;
                                                                     g_bt_follow_sel = false;
                                                                     g_bt_scroll = (row_idx * max_s) / (g_last_bt_visible - 1);
                                                                     if (g_bt_scroll > max_s) g_bt_scroll = max_s;
@@ -5704,6 +6400,38 @@ int main(int argc, char **argv) {
                                                         }
                                                     }
                                                 }
+                                            } else if (mode == 'M' && btn == 32 && g_drag_target != DRAG_NONE) {
+                                                // Continuous scrollbar drag (?1002h button-event motion)
+                                                if (g_drag_target == DRAG_PROC && g_last_proc_avail > 1) {
+                                                    int top_row = g_zoomed ? 4 : (g_sec_start[SEC_PROC] - g_view_scroll + 4);
+                                                    int row_idx = py - top_row;
+                                                    if (row_idx < 0) row_idx = 0;
+                                                    if (row_idx >= g_last_proc_avail) row_idx = g_last_proc_avail - 1;
+                                                    int max_s = (g_filtered_count > g_last_proc_avail) ? (g_filtered_count - g_last_proc_avail) : 0;
+                                                    g_proc_follow_sel = false;
+                                                    g_proc_scroll = (row_idx * max_s) / (g_last_proc_avail - 1);
+                                                    if (g_proc_scroll > max_s) g_proc_scroll = max_s;
+                                                } else if (g_drag_target == DRAG_NET_PROC && g_last_net_visible > 1) {
+                                                    int top_row = g_zoomed ? 4 : (g_sec_start[SEC_NET_PROC] - g_view_scroll + 4);
+                                                    int row_idx = py - top_row;
+                                                    if (row_idx < 0) row_idx = 0;
+                                                    if (row_idx >= g_last_net_visible) row_idx = g_last_net_visible - 1;
+                                                    int tot = netmon_get_proc_count();
+                                                    int max_s = (tot > g_last_net_visible) ? (tot - g_last_net_visible) : 0;
+                                                    g_net_follow_sel = false;
+                                                    g_net_proc_scroll = (row_idx * max_s) / (g_last_net_visible - 1);
+                                                    if (g_net_proc_scroll > max_s) g_net_proc_scroll = max_s;
+                                                } else if (g_drag_target == DRAG_BT && g_last_bt_visible > 1) {
+                                                    int top_row = g_zoomed ? 4 : (g_sec_start[SEC_BT_DEVICES] - g_view_scroll + 4);
+                                                    int row_idx = py - top_row;
+                                                    if (row_idx < 0) row_idx = 0;
+                                                    if (row_idx >= g_last_bt_visible) row_idx = g_last_bt_visible - 1;
+                                                    int tot = bluetooth_get_count();
+                                                    int max_s = (tot > g_last_bt_visible) ? (tot - g_last_bt_visible) : 0;
+                                                    g_bt_follow_sel = false;
+                                                    g_bt_scroll = (row_idx * max_s) / (g_last_bt_visible - 1);
+                                                    if (g_bt_scroll > max_s) g_bt_scroll = max_s;
+                                                }
                                             }
                                         }
                                     }
@@ -5711,11 +6439,14 @@ int main(int argc, char **argv) {
                             } else {
                                 if (g_show_hint) {
                                     g_show_hint = false;
+                                } else if (get_active_filter_text(g_current_section)[0] != '\0') {
+                                    apply_active_filter_text(g_current_section, "");
                                 } else if (g_search_query[0] != '\0') {
-                                    g_search_query[0] = '\0';
-                                    g_proc_selected = 0;
-                                    g_proc_scroll = 0;
-                                    apply_process_filter();
+                                    apply_active_filter_text(SEC_PROC, "");
+                                } else if (netmon_get_filter()[0] != '\0') {
+                                    apply_active_filter_text(SEC_NET_PROC, "");
+                                } else if (bluetooth_get_filter()[0] != '\0') {
+                                    apply_active_filter_text(SEC_BT_DEVICES, "");
                                 } else {
                                     g_menu_active = true;
                                     g_menu_selected = 0;

@@ -26,6 +26,7 @@ typedef struct {
     bool is_paired;
     int rssi; // negative dBm (e.g. -68), 0 if unknown
     double last_seen;
+    double first_seen;
     unsigned int class_of_device;
     int battery_percent; // -1 if unknown
     int battery_left;    // -1 if unknown (e.g. AirPods L)
@@ -58,7 +59,7 @@ void bluetooth_select_prev(void);
 void bluetooth_select_next(void);
 void bluetooth_select_index(int idx);
 
-/* Sorting */
+/* Sorting & Options */
 void bluetooth_cycle_sort(void);
 void bluetooth_set_sort(BtSortColumn col);
 void bluetooth_set_sort_state(BtSortColumn col, bool desc);
@@ -66,6 +67,13 @@ void bluetooth_toggle_sort_dir(void);
 BtSortColumn bluetooth_get_sort_col(void);
 bool bluetooth_get_sort_desc(void);
 bool bluetooth_sort_col_at_x(int width, int px, BtSortColumn *out_col);
+void bluetooth_set_filter(const char *query);
+const char *bluetooth_get_filter(void);
+void bluetooth_toggle_sparkline(void);
+void bluetooth_set_sparkline(bool enabled);
+bool bluetooth_is_sparkline(void);
+void bluetooth_set_fade_enabled(bool enabled);
+bool bluetooth_is_fade_enabled(void);
 
 /* Rendering */
 int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scroll_offset, bool is_active);

@@ -29,6 +29,12 @@
 static pthread_mutex_t g_bt_mutex = PTHREAD_MUTEX_INITIALIZER;
 static BtDeviceRecord g_devices[MAX_BT_DEVICES];
 static int g_device_count = 0;
+static int g_bt_view_idx[MAX_BT_DEVICES];
+static int g_bt_view_count = 0;
+static char g_bt_filter[128] = {0};
+static bool g_bt_sparkline = true;
+static bool g_bt_fade_enabled = true;
+static double g_bt_start_time = 0.0;
 static int g_selected_index = 0;
 static BtSortColumn g_sort_by = BT_SORT_STATUS;
 static bool g_sort_descending = true;
@@ -264,6 +270,7 @@ static BtDeviceRecord *find_or_create_device(const char *addr_str) {
     rec->battery_left = -1;
     rec->battery_right = -1;
     rec->battery_case = -1;
+    rec->first_seen = get_now_sec();
     snprintf(rec->address, sizeof(rec->address), "%s", addr_str);
     return rec;
 }
@@ -326,6 +333,9 @@ static int compare_bt_devices(const void *a, const void *b) {
     return g_sort_descending ? -res : res;
 }
 
+static void rebuild_bt_view(void);
+static void bt_sort_and_rebuild(void);
+
 @implementation BtScannerDelegate
 - (void)deviceInquiryDeviceFound:(IOBluetoothDeviceInquiry *)sender device:(IOBluetoothDevice *)device {
     (void)sender;
@@ -346,8 +356,11 @@ static int compare_bt_devices(const void *a, const void *b) {
             populate_bt_device_battery(rec, device);
             int r = (int)[device RSSI];
             if (r != 0 && r != 127) record_bt_rssi(rec, r);
+            double now = get_now_sec();
+            if (!rec->in_range) rec->first_seen = now;
             rec->in_range = true;
-            rec->last_seen = get_now_sec();
+            rec->last_seen = now;
+            rebuild_bt_view();
         }
     }
     pthread_mutex_unlock(&g_bt_mutex);
@@ -577,7 +590,7 @@ static void internal_poll_paired(void) {
         }
 
         poll_bt_hid_batteries();
-        qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+        bt_sort_and_rebuild();
         pthread_mutex_unlock(&g_bt_mutex);
     }
 }
@@ -825,6 +838,36 @@ static void *bt_background_worker(void *arg) {
     return NULL;
 }
 
+static bool bt_device_matches_filter(const BtDeviceRecord *d) {
+    if (g_bt_filter[0] == '\0') return true;
+    const char *st = d->connected ? "CONNECTED" : (d->in_range ? "NEARBY" : "PAIRED");
+    return (strcasestr(d->name, g_bt_filter) != NULL ||
+            strcasestr(d->type, g_bt_filter) != NULL ||
+            strcasestr(d->address, g_bt_filter) != NULL ||
+            strcasestr(st, g_bt_filter) != NULL);
+}
+
+static void rebuild_bt_view(void) {
+    g_bt_view_count = 0;
+    for (int i = 0; i < g_device_count && g_bt_view_count < MAX_BT_DEVICES; i++) {
+        if (bt_device_matches_filter(&g_devices[i])) {
+            g_bt_view_idx[g_bt_view_count++] = i;
+        }
+    }
+    if (g_bt_view_count == 0) {
+        g_selected_index = 0;
+    } else if (g_selected_index >= g_bt_view_count) {
+        g_selected_index = g_bt_view_count - 1;
+    } else if (g_selected_index < 0) {
+        g_selected_index = 0;
+    }
+}
+
+static void bt_sort_and_rebuild(void) {
+    qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+    rebuild_bt_view();
+}
+
 void bluetooth_init(void) {
     pthread_mutex_lock(&g_bt_mutex);
     memset(g_devices, 0, sizeof(g_devices));
@@ -833,9 +876,11 @@ void bluetooth_init(void) {
     g_oslog_last_backfill = 0.0;
     g_oslog_busy = false;
     g_device_count = 0;
+    g_bt_view_count = 0;
     g_selected_index = 0;
     g_sort_by = BT_SORT_STATUS;
     g_sort_descending = true;
+    g_bt_start_time = get_now_sec();
     pthread_mutex_unlock(&g_bt_mutex);
 
     internal_poll_paired();
@@ -877,7 +922,7 @@ void bluetooth_cleanup(void) {
 }
 
 int bluetooth_get_count(void) {
-    return g_device_count;
+    return g_bt_view_count;
 }
 
 int bluetooth_get_selected_index(void) {
@@ -891,11 +936,11 @@ bool bluetooth_is_powered_on(void) {
 bool bluetooth_get_selected_device(BtDeviceRecord *out) {
     if (!out) return false;
     pthread_mutex_lock(&g_bt_mutex);
-    if (g_device_count == 0 || g_selected_index < 0 || g_selected_index >= g_device_count) {
+    if (g_bt_view_count == 0 || g_selected_index < 0 || g_selected_index >= g_bt_view_count) {
         pthread_mutex_unlock(&g_bt_mutex);
         return false;
     }
-    *out = g_devices[g_selected_index];
+    *out = g_devices[g_bt_view_idx[g_selected_index]];
     pthread_mutex_unlock(&g_bt_mutex);
     return true;
 }
@@ -922,20 +967,20 @@ void bluetooth_select_prev(void) {
 
 void bluetooth_select_next(void) {
     pthread_mutex_lock(&g_bt_mutex);
-    if (g_selected_index < g_device_count - 1) g_selected_index++;
+    if (g_selected_index < g_bt_view_count - 1) g_selected_index++;
     pthread_mutex_unlock(&g_bt_mutex);
 }
 
 void bluetooth_select_index(int idx) {
     pthread_mutex_lock(&g_bt_mutex);
-    if (idx >= 0 && idx < g_device_count) g_selected_index = idx;
+    if (idx >= 0 && idx < g_bt_view_count) g_selected_index = idx;
     pthread_mutex_unlock(&g_bt_mutex);
 }
 
 void bluetooth_cycle_sort(void) {
     pthread_mutex_lock(&g_bt_mutex);
     g_sort_by = (BtSortColumn)((g_sort_by + 1) % BT_SORT_COUNT);
-    qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+    bt_sort_and_rebuild();
     pthread_mutex_unlock(&g_bt_mutex);
 }
 
@@ -947,7 +992,7 @@ void bluetooth_set_sort(BtSortColumn col) {
         g_sort_by = col;
         g_sort_descending = true;
     }
-    qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+    bt_sort_and_rebuild();
     pthread_mutex_unlock(&g_bt_mutex);
 }
 
@@ -956,19 +1001,61 @@ void bluetooth_set_sort_state(BtSortColumn col, bool desc) {
     pthread_mutex_lock(&g_bt_mutex);
     g_sort_by = col;
     g_sort_descending = desc;
-    qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+    bt_sort_and_rebuild();
     pthread_mutex_unlock(&g_bt_mutex);
 }
 
 void bluetooth_toggle_sort_dir(void) {
     pthread_mutex_lock(&g_bt_mutex);
     g_sort_descending = !g_sort_descending;
-    qsort(g_devices, (size_t)g_device_count, sizeof(BtDeviceRecord), compare_bt_devices);
+    bt_sort_and_rebuild();
     pthread_mutex_unlock(&g_bt_mutex);
 }
 
 BtSortColumn bluetooth_get_sort_col(void) { return g_sort_by; }
 bool bluetooth_get_sort_desc(void) { return g_sort_descending; }
+
+void bluetooth_set_filter(const char *query) {
+    pthread_mutex_lock(&g_bt_mutex);
+    if (query) {
+        snprintf(g_bt_filter, sizeof(g_bt_filter), "%s", query);
+    } else {
+        g_bt_filter[0] = '\0';
+    }
+    g_selected_index = 0;
+    rebuild_bt_view();
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+const char *bluetooth_get_filter(void) {
+    return g_bt_filter;
+}
+
+void bluetooth_toggle_sparkline(void) {
+    pthread_mutex_lock(&g_bt_mutex);
+    g_bt_sparkline = !g_bt_sparkline;
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+void bluetooth_set_sparkline(bool enabled) {
+    pthread_mutex_lock(&g_bt_mutex);
+    g_bt_sparkline = enabled;
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+bool bluetooth_is_sparkline(void) {
+    return g_bt_sparkline;
+}
+
+void bluetooth_set_fade_enabled(bool enabled) {
+    pthread_mutex_lock(&g_bt_mutex);
+    g_bt_fade_enabled = enabled;
+    pthread_mutex_unlock(&g_bt_mutex);
+}
+
+bool bluetooth_is_fade_enabled(void) {
+    return g_bt_fade_enabled;
+}
 
 static const char *color_for_type(const char *t) {
     if (strcmp(t, "KEYBOARD") == 0 || strcmp(t, "TRACKPAD") == 0 || strcmp(t, "MOUSE") == 0) return "\033[38;5;117m";
@@ -1116,22 +1203,23 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
 
     if (!g_powered_on) {
         snprintf(lines[line_idx++], 1024, "  \033[1;33m⚠️  Bluetooth is Powered Off\033[0m");
-    } else if (g_device_count == 0) {
-        snprintf(lines[line_idx++], 1024, "  \033[38;5;245mScanning for Bluetooth devices...\033[0m");
+    } else if (g_bt_view_count == 0) {
+        snprintf(lines[line_idx++], 1024, "  \033[38;5;245m%s\033[0m",
+                 g_bt_filter[0] ? "No matching Bluetooth devices" : "Scanning for Bluetooth devices...");
     } else {
         int visible = max_lines - 2;
         if (visible < 1) visible = 1;
 
         int thumb_top = -1, thumb_bot = -1;
-        if (g_device_count > 0) {
-            if (g_device_count <= visible) {
+        if (g_bt_view_count > 0) {
+            if (g_bt_view_count <= visible) {
                 thumb_top = 0;
                 thumb_bot = visible - 1;
             } else {
-                int thumb_h = (visible * visible) / g_device_count;
+                int thumb_h = (visible * visible) / g_bt_view_count;
                 if (thumb_h < 1) thumb_h = 1;
                 if (thumb_h > visible) thumb_h = visible;
-                int max_scroll = g_device_count - visible;
+                int max_scroll = g_bt_view_count - visible;
                 int s = scroll_offset;
                 if (s < 0) s = 0;
                 if (s > max_scroll) s = max_scroll;
@@ -1142,12 +1230,18 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
             }
         }
 
+        double now_sec = get_now_sec();
+        bool warmup_done = (g_bt_start_time > 0.0 && (now_sec - g_bt_start_time) > 4.0);
+        bool filtering = (g_bt_filter[0] != '\0');
+        static const char *kSparkBlocks[8] = { "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
+
         for (int i = 0; i < visible; i++) {
             int idx = scroll_offset + i;
             int row_l = line_idx++;
-            if (idx < g_device_count) {
-                BtDeviceRecord *d = &g_devices[idx];
+            if (idx < g_bt_view_count) {
+                BtDeviceRecord *d = &g_devices[g_bt_view_idx[idx]];
                 bool is_sel = (idx == g_selected_index && is_active);
+                bool is_new_pulse = (warmup_done && d->first_seen > 0.0 && (now_sec - d->first_seen) <= 2.5);
 
                 const char *bg = is_sel ? CLR_SEL_BG : "";
                 const char *rst = is_sel ? ("\033[0m" CLR_SEL_BG) : "\033[0m";
@@ -1155,7 +1249,7 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                 char disp_name[256];
                 format_display_str(disp_name, sizeof(disp_name), d->name, name_w);
 
-                // Status formatting (exact 11 display columns)
+                // Status formatting (exact 10 display columns)
                 char stat_str[128];
                 if (d->connected) {
                     snprintf(stat_str, sizeof(stat_str), "%s%-*s%s", CLR_GREEN, stat_w, "CONNECTED", rst);
@@ -1165,28 +1259,49 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                     snprintf(stat_str, sizeof(stat_str), "\033[38;5;244m%-*s%s", stat_w, "PAIRED", rst);
                 }
 
-                // Signal bar formatting (exact 14 display columns)
+                // Signal meter / sparkline formatting (exact 14 display columns)
                 char sig_str[256];
                 if (d->rssi < 0) {
-                    const char *bar_clr = CLR_RED;
-                    int filled = 1;
-                    if (d->rssi >= -55) { bar_clr = CLR_GREEN; filled = 4; }
-                    else if (d->rssi >= -70) { bar_clr = CLR_GREEN; filled = 3; }
-                    else if (d->rssi >= -82) { bar_clr = CLR_YELLOW; filled = 2; }
-
-                    char bars[64];
-                    int boff = snprintf(bars, sizeof(bars), "%s", bar_clr);
-                    for (int b = 0; b < filled && boff < (int)sizeof(bars) - 4; b++) {
-                        boff += snprintf(bars + boff, sizeof(bars) - (size_t)boff, "█");
-                    }
-                    if (filled < 4) {
-                        boff += snprintf(bars + boff, sizeof(bars) - (size_t)boff, "\033[38;5;240m");
-                        for (int b = filled; b < 4 && boff < (int)sizeof(bars) - 4; b++) {
-                            boff += snprintf(bars + boff, sizeof(bars) - (size_t)boff, "░");
+                    if (g_bt_sparkline && d->rssi_hist_count >= 2) {
+                        char spark[128] = {0};
+                        int soff2 = 0;
+                        int n = (d->rssi_hist_count < 4) ? d->rssi_hist_count : 4;
+                        int pad = 4 - n;
+                        for (int p = 0; p < pad; p++) {
+                            soff2 += snprintf(spark + soff2, sizeof(spark) - (size_t)soff2, " ");
                         }
+                        int start = d->rssi_hist_count - n;
+                        for (int s_i = start; s_i < d->rssi_hist_count; s_i++) {
+                            int rv = d->rssi_hist[s_i];
+                            const char *sclr = (rv >= -70) ? CLR_GREEN : ((rv >= -82) ? CLR_YELLOW : CLR_RED);
+                            int lvl = (int)((((double)(rv + 96)) / 50.0) * 7.0);
+                            if (lvl < 0) lvl = 0;
+                            if (lvl > 7) lvl = 7;
+                            soff2 += snprintf(spark + soff2, sizeof(spark) - (size_t)soff2, "%s%s", sclr, kSparkBlocks[lvl]);
+                        }
+                        snprintf(sig_str, sizeof(sig_str), "%s%s \033[38;5;245m%4ddBm  %s",
+                                 spark, rst, d->rssi, rst);
+                    } else {
+                        const char *bar_clr = CLR_RED;
+                        int filled = 1;
+                        if (d->rssi >= -55) { bar_clr = CLR_GREEN; filled = 4; }
+                        else if (d->rssi >= -70) { bar_clr = CLR_GREEN; filled = 3; }
+                        else if (d->rssi >= -82) { bar_clr = CLR_YELLOW; filled = 2; }
+
+                        char bars[64];
+                        int boff = snprintf(bars, sizeof(bars), "%s", bar_clr);
+                        for (int b = 0; b < filled && boff < (int)sizeof(bars) - 4; b++) {
+                            boff += snprintf(bars + boff, sizeof(bars) - (size_t)boff, "█");
+                        }
+                        if (filled < 4) {
+                            boff += snprintf(bars + boff, sizeof(bars) - (size_t)boff, "\033[38;5;240m");
+                            for (int b = filled; b < 4 && boff < (int)sizeof(bars) - 4; b++) {
+                                boff += snprintf(bars + boff, sizeof(bars) - (size_t)boff, "░");
+                            }
+                        }
+                        snprintf(sig_str, sizeof(sig_str), "%s%s \033[38;5;245m%4ddBm  %s",
+                                 bars, rst, d->rssi, rst);
                     }
-                    snprintf(sig_str, sizeof(sig_str), "%s%s \033[38;5;245m%4ddBm  %s",
-                             bars, rst, d->rssi, rst);
                 } else {
                     snprintf(sig_str, sizeof(sig_str), "\033[38;5;240m░░░░  ---     %s", rst);
                 }
@@ -1203,7 +1318,11 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                 }
 
                 // Device Name color
-                const char *name_clr = is_sel ? "\033[1;37m" : (d->connected ? "\033[1;37m" : (d->in_range ? "\033[38;5;255m" : "\033[38;5;246m"));
+                const char *name_clr = filtering ? "\033[1;31m"
+                                     : (is_new_pulse ? "\033[1;32m"
+                                     : (is_sel ? "\033[1;37m"
+                                     : (d->connected ? "\033[1;37m"
+                                     : (d->in_range ? "\033[38;5;255m" : "\033[38;5;246m"))));
 
                 snprintf(lines[row_l], 1024,
                          "  %s%s%s%s %s%-*s%s %s %s %s \033[38;5;244m%-*s\033[0m",
@@ -1214,6 +1333,12 @@ int bluetooth_render_lines(char lines[][1024], int max_lines, int width, int scr
                          bat_str,
                          sig_str,
                          addr_w, d->address);
+                if (g_bt_fade_enabled && !is_sel && !filtering && !is_new_pulse) {
+                    int fstep = ansi_table_fade_step(i, visible, scroll_offset, g_bt_view_count);
+                    if (fstep >= 0) {
+                        ansi_apply_vertical_fade(lines[row_l], 1024, fstep, true);
+                    }
+                }
             } else {
                 snprintf(lines[row_l], 1024, "  \033[38;5;240m--\033[0m");
             }

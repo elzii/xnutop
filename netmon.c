@@ -36,12 +36,12 @@
 
 /* Colors matching our dashboard theme */
 #define CLR_RESET       "\033[0m"
-#define CLR_BORDER      "\033[38;5;242m"
-#define CLR_MUTED       "\033[38;5;245m"
+#define CLR_BORDER      "\033[0;38;5;242m"
+#define CLR_MUTED       "\033[0;38;5;245m"
 #define CLR_BOLD_WHITE  "\033[1;37m"
 #define CLR_DIM_WHITE   "\033[0;37m"
-#define CLR_GREEN       "\033[1;32m"
-#define CLR_RED         "\033[1;91m"
+#define CLR_GREEN       "\033[1;38;2;45;255;105m"
+#define CLR_RED         "\033[1;38;2;255;55;65m"
 #define CLR_CYAN        "\033[1;36m"
 #define CLR_SEL_BG      "\033[48;5;238m\033[1m"
 
@@ -66,6 +66,7 @@ static const char *BRAILLE_DOWN[25] = {
 typedef struct {
     pid_t pid;
     char name[128];
+    char remote_addrs[192];
     int conns;
     uint64_t total_rx;
     uint64_t total_tx;
@@ -76,6 +77,7 @@ typedef struct {
     double rate_rx;
     double rate_tx;
     double last_update;
+    double first_seen;
     bool has_baseline;
     bool active;
     double hist_rx[NETMON_PROC_HIST_LEN];
@@ -84,8 +86,34 @@ typedef struct {
     int hist_count;
 } InternalProcessRecord;
 
+typedef struct {
+    pid_t pid;
+    char name[128];
+    int conns;
+    uint64_t total_rx;
+    uint64_t total_tx;
+    uint64_t session_rx;
+    uint64_t session_tx;
+    double rate_rx;
+    double rate_tx;
+    double first_seen;
+    int group_count;
+    bool is_group_parent;
+    bool is_expanded;
+    bool is_group_child;
+} NetViewRow;
+
 static InternalProcessRecord g_procs[NETMON_MAX_PROCS];
 static size_t g_proc_count = 0;
+
+static NetViewRow g_view[NETMON_MAX_PROCS];
+static int g_view_count = 0;
+static char g_filter_query[128] = {0};
+static bool g_group_procs = false;
+static bool g_fade_enabled = true;
+static double g_netmon_start_time = 0.0;
+static char g_expanded_groups[32][128];
+static int g_expanded_group_count = 0;
 
 static NetSocketDetail g_sockets[NETMON_MAX_SOCKETS];
 static size_t g_socket_count = 0;
@@ -210,6 +238,175 @@ static int utf8_display_width(const char *s) {
     return term_display_width(s);
 }
 
+int ansi_table_fade_step(int row_idx, int visible_rows, int scroll_offset, int total_rows) {
+    if (visible_rows < 7 || row_idx < 0 || row_idx >= visible_rows) return -1;
+    int depth = (visible_rows - 4) / 3;
+    if (depth > 6) depth = 6;
+    if (depth < 1) return -1;
+
+    bool fade_top = (scroll_offset > 0 && row_idx < depth);
+    bool fade_bot = (scroll_offset + visible_rows < total_rows && row_idx >= visible_rows - depth);
+    if (!fade_top && !fade_bot) return -1;
+
+    int dist = depth;
+    if (fade_top && row_idx < dist) dist = row_idx;
+    if (fade_bot) {
+        int db = (visible_rows - 1) - row_idx;
+        if (db < dist) dist = db;
+    }
+    int step = (depth >= 6) ? dist : (dist * 5) / depth;
+    if (step < 0) step = 0;
+    if (step > 5) step = 5;
+    return step;
+}
+
+static void ansi_16_to_rgb(int code, int *r, int *g, int *b) {
+    static const int kPal[16][3] = {
+        {  30,  30,  30 }, { 205,  49,  49 }, {  13, 188, 121 }, { 229, 229,  16 },
+        {  36, 114, 200 }, { 188,  63, 188 }, {  17, 168, 205 }, { 215, 215, 215 },
+        { 102, 102, 102 }, { 241,  76,  76 }, {  35, 209, 139 }, { 245, 245,  67 },
+        {  59, 142, 234 }, { 214, 112, 214 }, {  41, 184, 219 }, { 245, 245, 245 }
+    };
+    if (code < 0) code = 7;
+    if (code > 15) code = 15;
+    *r = kPal[code][0];
+    *g = kPal[code][1];
+    *b = kPal[code][2];
+}
+
+static void xterm256_to_rgb(int idx, int *r, int *g, int *b) {
+    static const int kCube[6] = { 0, 95, 135, 175, 215, 255 };
+    if (idx < 16) {
+        ansi_16_to_rgb(idx, r, g, b);
+    } else if (idx < 232) {
+        int c = idx - 16;
+        *r = kCube[c / 36];
+        *g = kCube[(c / 6) % 6];
+        *b = kCube[c % 6];
+    } else {
+        int v = 8 + (idx - 232) * 10;
+        *r = v; *g = v; *b = v;
+    }
+}
+
+static int append_blended_fg(char *dst, size_t dst_cap, size_t off, int r, int g, int b, int fade_step, bool truecolor_blend) {
+    static const int kGray256[6] = { 250, 251, 252, 253, 254, 255 };
+    static const double kAlpha[6] = { 0.36, 0.48, 0.60, 0.72, 0.84, 0.93 };
+    if (off >= dst_cap) return 0;
+    if (!truecolor_blend) {
+        return snprintf(dst + off, dst_cap - off, "\033[38;5;%dm", kGray256[fade_step]);
+    }
+    const double bg = 28.0;
+    double a = kAlpha[fade_step];
+    int br = (int)llround(bg + ((double)r - bg) * a);
+    int bg_c = (int)llround(bg + ((double)g - bg) * a);
+    int bb = (int)llround(bg + ((double)b - bg) * a);
+    if (br < 0) br = 0; if (br > 255) br = 255;
+    if (bg_c < 0) bg_c = 0; if (bg_c > 255) bg_c = 255;
+    if (bb < 0) bb = 0; if (bb > 255) bb = 255;
+    return snprintf(dst + off, dst_cap - off, "\033[38;2;%d;%d;%dm", br, bg_c, bb);
+}
+
+void ansi_apply_vertical_fade(char *line, size_t maxlen, int fade_step, bool truecolor_blend) {
+    if (!line || maxlen == 0 || fade_step < 0 || fade_step > 5) return;
+    char out[2048];
+    size_t cap = (maxlen < sizeof(out)) ? maxlen : sizeof(out);
+    size_t oi = 0;
+
+    int def_r = 220, def_g = 220, def_b = 220;
+    int cur_r = def_r, cur_g = def_g, cur_b = def_b;
+    bool cur_bold = false;
+
+    oi += (size_t)append_blended_fg(out, cap, oi, cur_r, cur_g, cur_b, fade_step, truecolor_blend);
+
+    const char *p = line;
+    while (*p && oi < cap - 32) {
+        if (*p == '\033' && p[1] == '[') {
+            p += 2;
+            const char *seq_start = p;
+            while (*p && !((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z'))) p++;
+            char term = *p ? *p++ : '\0';
+            if (term != 'm') continue;
+
+            int toks[16];
+            int nt = 0;
+            int val = 0;
+            bool in_num = false;
+            for (const char *q = seq_start; q < p - 1; q++) {
+                if (*q >= '0' && *q <= '9') {
+                    val = val * 10 + (*q - '0');
+                    in_num = true;
+                } else if (*q == ';' || *q == ':') {
+                    if (nt < 16) toks[nt++] = in_num ? val : 0;
+                    val = 0;
+                    in_num = false;
+                }
+            }
+            if (in_num && nt < 16) toks[nt++] = val;
+            if (nt == 0) { toks[nt++] = 0; }
+
+            bool saw_reset = false;
+            bool fg_changed = false;
+            char kept[64] = {0};
+            int klen = 0;
+
+            for (int ti = 0; ti < nt; ti++) {
+                int code = toks[ti];
+                if (code == 0) {
+                    saw_reset = true;
+                    cur_bold = false;
+                    cur_r = def_r; cur_g = def_g; cur_b = def_b;
+                    fg_changed = true;
+                    klen += snprintf(kept + klen, sizeof(kept) - (size_t)klen, "%s0", klen ? ";" : "");
+                } else if (code == 1) {
+                    cur_bold = true;
+                    klen += snprintf(kept + klen, sizeof(kept) - (size_t)klen, "%s1", klen ? ";" : "");
+                } else if (code == 22) {
+                    cur_bold = false;
+                    klen += snprintf(kept + klen, sizeof(kept) - (size_t)klen, "%s22", klen ? ";" : "");
+                } else if (code == 39) {
+                    cur_r = def_r; cur_g = def_g; cur_b = def_b;
+                    fg_changed = true;
+                } else if (code >= 30 && code <= 37) {
+                    ansi_16_to_rgb((code - 30) + (cur_bold ? 8 : 0), &cur_r, &cur_g, &cur_b);
+                    fg_changed = true;
+                } else if (code >= 90 && code <= 97) {
+                    ansi_16_to_rgb(8 + (code - 90), &cur_r, &cur_g, &cur_b);
+                    fg_changed = true;
+                } else if (code == 38 && ti + 2 < nt && toks[ti + 1] == 5) {
+                    xterm256_to_rgb(toks[ti + 2], &cur_r, &cur_g, &cur_b);
+                    fg_changed = true;
+                    ti += 2;
+                } else if (code == 38 && ti + 4 < nt && toks[ti + 1] == 2) {
+                    cur_r = toks[ti + 2]; cur_g = toks[ti + 3]; cur_b = toks[ti + 4];
+                    fg_changed = true;
+                    ti += 4;
+                } else if (code == 48 && ti + 2 < nt && toks[ti + 1] == 5) {
+                    klen += snprintf(kept + klen, sizeof(kept) - (size_t)klen, "%s48;5;%d", klen ? ";" : "", toks[ti + 2]);
+                    ti += 2;
+                } else if (code == 48 && ti + 4 < nt && toks[ti + 1] == 2) {
+                    klen += snprintf(kept + klen, sizeof(kept) - (size_t)klen, "%s48;2;%d;%d;%d", klen ? ";" : "",
+                                     toks[ti + 2], toks[ti + 3], toks[ti + 4]);
+                    ti += 4;
+                } else {
+                    klen += snprintf(kept + klen, sizeof(kept) - (size_t)klen, "%s%d", klen ? ";" : "", code);
+                }
+            }
+
+            if (klen > 0) {
+                oi += (size_t)snprintf(out + oi, cap - oi, "\033[%sm", kept);
+            }
+            if ((fg_changed || saw_reset) && *p != '\0') {
+                oi += (size_t)append_blended_fg(out, cap, oi, cur_r, cur_g, cur_b, fade_step, truecolor_blend);
+            }
+        } else {
+            out[oi++] = *p++;
+        }
+    }
+    out[oi] = '\0';
+    snprintf(line, maxlen, "%s", out);
+}
+
 static void format_iec_rate(char *out, size_t out_len, double bytes_per_sec) {
     if (bytes_per_sec < 1024.0) {
         snprintf(out, out_len, "%.1f B/s", bytes_per_sec);
@@ -326,7 +523,9 @@ static InternalProcessRecord *find_or_create_proc(pid_t pid) {
     memset(rec, 0, sizeof(*rec));
     rec->pid = pid;
     resolve_proc_name(pid, rec->name, sizeof(rec->name));
-    rec->last_update = get_time_sec();
+    double now = get_time_sec();
+    rec->last_update = now;
+    rec->first_seen = now;
     return rec;
 }
 
@@ -334,6 +533,7 @@ static void poll_libproc_sockets(void) {
     for (size_t i = 0; i < g_proc_count; i++) {
         g_procs[i].conns = 0;
         g_procs[i].active = false;
+        g_procs[i].remote_addrs[0] = '\0';
     }
     g_socket_count = 0;
 
@@ -358,6 +558,8 @@ static void poll_libproc_sockets(void) {
 
         int fds_count = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fds_size) / (int)sizeof(struct proc_fdinfo);
         int non_loopback_conns = 0;
+        char rem_summary[192] = {0};
+        size_t rem_off = 0;
 
         for (int j = 0; j < fds_count; j++) {
             if (fds[j].proc_fdtype == PROX_FDTYPE_SOCKET) {
@@ -390,6 +592,15 @@ static void poll_libproc_sockets(void) {
                     if (is_loopback(laddr) || is_loopback(raddr)) continue;
                     non_loopback_conns++;
 
+                    if (rem_off < sizeof(rem_summary) - 24) {
+                        char ep[80];
+                        snprintf(ep, sizeof(ep), "%s:%d", raddr, rport);
+                        if (!strstr(rem_summary, ep)) {
+                            rem_off += (size_t)snprintf(rem_summary + rem_off, sizeof(rem_summary) - rem_off,
+                                                        "%s%s", rem_off > 0 ? " " : "", ep);
+                        }
+                    }
+
                     if (g_detail_open && pid == g_inspected_pid && g_socket_count < NETMON_MAX_SOCKETS) {
                         NetSocketDetail *sd = &g_sockets[g_socket_count++];
                         snprintf(sd->proto, sizeof(sd->proto), "%s", (proto == IPPROTO_TCP) ? "tcp" : "udp");
@@ -414,6 +625,7 @@ static void poll_libproc_sockets(void) {
             if (rec && !is_ignored_name(rec->name)) {
                 rec->conns = non_loopback_conns;
                 rec->active = true;
+                snprintf(rec->remote_addrs, sizeof(rec->remote_addrs), "%s", rem_summary);
             }
         }
     }
@@ -580,9 +792,9 @@ static void collect_nettop_bandwidth(void) {
     pclose(fp);
 }
 
-static int compare_procs(const void *a, const void *b) {
-    const InternalProcessRecord *pa = (const InternalProcessRecord *)a;
-    const InternalProcessRecord *pb = (const InternalProcessRecord *)b;
+static int compare_view_rows(const void *a, const void *b) {
+    const NetViewRow *pa = (const NetViewRow *)a;
+    const NetViewRow *pb = (const NetViewRow *)b;
     int res = 0;
 
     switch (g_sort_by) {
@@ -625,15 +837,149 @@ static int compare_procs(const void *a, const void *b) {
     return g_sort_descending ? -res : res;
 }
 
+static bool is_net_group_expanded(const char *name) {
+    for (int i = 0; i < g_expanded_group_count; i++) {
+        if (strcasecmp(g_expanded_groups[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static bool net_proc_matches_filter(const InternalProcessRecord *p) {
+    if (g_filter_query[0] == '\0') return true;
+    char pidbuf[24];
+    snprintf(pidbuf, sizeof(pidbuf), "%d", (int)p->pid);
+    if (strcasestr(p->name, g_filter_query) != NULL) return true;
+    if (strstr(pidbuf, g_filter_query) != NULL) return true;
+    if (p->remote_addrs[0] && strcasestr(p->remote_addrs, g_filter_query) != NULL) return true;
+    return false;
+}
+
+static void netmon_rebuild_view(void) {
+    g_view_count = 0;
+
+    InternalProcessRecord *filtered[NETMON_MAX_PROCS];
+    int fcnt = 0;
+    for (size_t i = 0; i < g_proc_count && fcnt < NETMON_MAX_PROCS; i++) {
+        if (net_proc_matches_filter(&g_procs[i])) {
+            filtered[fcnt++] = &g_procs[i];
+        }
+    }
+
+    if (!g_group_procs) {
+        for (int i = 0; i < fcnt; i++) {
+            InternalProcessRecord *p = filtered[i];
+            NetViewRow *vr = &g_view[g_view_count++];
+            memset(vr, 0, sizeof(*vr));
+            vr->pid = p->pid;
+            snprintf(vr->name, sizeof(vr->name), "%s", p->name);
+            vr->conns = p->conns;
+            vr->total_rx = p->total_rx;
+            vr->total_tx = p->total_tx;
+            vr->session_rx = p->session_rx;
+            vr->session_tx = p->session_tx;
+            vr->rate_rx = p->rate_rx;
+            vr->rate_tx = p->rate_tx;
+            vr->first_seen = p->first_seen;
+            vr->group_count = 1;
+        }
+        qsort(g_view, (size_t)g_view_count, sizeof(NetViewRow), compare_view_rows);
+    } else {
+        NetViewRow parents[NETMON_MAX_PROCS];
+        int pcnt = 0;
+        for (int i = 0; i < fcnt; i++) {
+            InternalProcessRecord *p = filtered[i];
+            int found = -1;
+            for (int k = 0; k < pcnt; k++) {
+                if (strcasecmp(parents[k].name, p->name) == 0) {
+                    found = k;
+                    break;
+                }
+            }
+            if (found < 0) {
+                NetViewRow *pr = &parents[pcnt++];
+                memset(pr, 0, sizeof(*pr));
+                pr->pid = p->pid;
+                snprintf(pr->name, sizeof(pr->name), "%s", p->name);
+                pr->conns = p->conns;
+                pr->total_rx = p->total_rx;
+                pr->total_tx = p->total_tx;
+                pr->session_rx = p->session_rx;
+                pr->session_tx = p->session_tx;
+                pr->rate_rx = p->rate_rx;
+                pr->rate_tx = p->rate_tx;
+                pr->first_seen = p->first_seen;
+                pr->group_count = 1;
+                pr->is_group_parent = true;
+                pr->is_expanded = is_net_group_expanded(p->name);
+            } else {
+                NetViewRow *pr = &parents[found];
+                pr->conns += p->conns;
+                pr->total_rx += p->total_rx;
+                pr->total_tx += p->total_tx;
+                pr->session_rx += p->session_rx;
+                pr->session_tx += p->session_tx;
+                pr->rate_rx += p->rate_rx;
+                pr->rate_tx += p->rate_tx;
+                if (p->first_seen > pr->first_seen) pr->first_seen = p->first_seen;
+                pr->group_count++;
+            }
+        }
+        qsort(parents, (size_t)pcnt, sizeof(NetViewRow), compare_view_rows);
+
+        for (int k = 0; k < pcnt && g_view_count < NETMON_MAX_PROCS; k++) {
+            if (parents[k].group_count == 1) parents[k].is_group_parent = false;
+            g_view[g_view_count++] = parents[k];
+            if (parents[k].is_group_parent && parents[k].is_expanded) {
+                NetViewRow children[128];
+                int ccnt = 0;
+                for (int i = 0; i < fcnt && ccnt < 128; i++) {
+                    if (strcasecmp(filtered[i]->name, parents[k].name) == 0) {
+                        InternalProcessRecord *p = filtered[i];
+                        NetViewRow *cr = &children[ccnt++];
+                        memset(cr, 0, sizeof(*cr));
+                        cr->pid = p->pid;
+                        snprintf(cr->name, sizeof(cr->name), "%s", p->name);
+                        cr->conns = p->conns;
+                        cr->total_rx = p->total_rx;
+                        cr->total_tx = p->total_tx;
+                        cr->session_rx = p->session_rx;
+                        cr->session_tx = p->session_tx;
+                        cr->rate_rx = p->rate_rx;
+                        cr->rate_tx = p->rate_tx;
+                        cr->first_seen = p->first_seen;
+                        cr->group_count = 1;
+                        cr->is_group_child = true;
+                    }
+                }
+                qsort(children, (size_t)ccnt, sizeof(NetViewRow), compare_view_rows);
+                for (int c = 0; c < ccnt && g_view_count < NETMON_MAX_PROCS; c++) {
+                    g_view[g_view_count++] = children[c];
+                }
+            }
+        }
+    }
+
+    if (g_view_count > 0) {
+        if (g_selected_index >= g_view_count) g_selected_index = g_view_count - 1;
+        if (g_selected_index < 0) g_selected_index = 0;
+        g_inspected_pid = g_view[g_selected_index].pid;
+    } else {
+        g_selected_index = 0;
+    }
+}
+
 void netmon_init(void) {
     pthread_mutex_lock(&g_mutex);
     memset(g_procs, 0, sizeof(g_procs));
+    memset(g_view, 0, sizeof(g_view));
     g_proc_count = 0;
+    g_view_count = 0;
     g_selected_index = 0;
     g_session_rx = 0;
     g_session_tx = 0;
     g_lifetime_rx = 0;
     g_lifetime_tx = 0;
+    g_netmon_start_time = get_time_sec();
     pthread_mutex_unlock(&g_mutex);
 }
 
@@ -863,8 +1209,6 @@ void netmon_poll(void) {
     if (cur_life_rx > g_lifetime_rx) g_lifetime_rx = cur_life_rx;
     if (cur_life_tx > g_lifetime_tx) g_lifetime_tx = cur_life_tx;
 
-    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
-
     double cur_rx = (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) ?
                     g_interfaces[g_current_if_idx].rate_rx : sum_down;
     double cur_tx = (g_if_count > 0 && g_current_if_idx >= 0 && g_current_if_idx < g_if_count) ?
@@ -875,17 +1219,13 @@ void netmon_poll(void) {
     g_history_idx = (g_history_idx + 1) % NETMON_CHART_HISTORY_LEN;
     if (g_history_count < NETMON_CHART_HISTORY_LEN) g_history_count++;
 
-    if (g_proc_count > 0) {
-        if (g_selected_index >= (int)g_proc_count) g_selected_index = (int)g_proc_count - 1;
-        if (g_selected_index < 0) g_selected_index = 0;
-        g_inspected_pid = g_procs[g_selected_index].pid;
-    }
+    netmon_rebuild_view();
 
     pthread_mutex_unlock(&g_mutex);
 }
 
 int netmon_get_proc_count(void) {
-    return (int)g_proc_count;
+    return g_view_count;
 }
 
 int netmon_get_selected_index(void) {
@@ -896,8 +1236,8 @@ void netmon_select_prev(void) {
     pthread_mutex_lock(&g_mutex);
     if (g_selected_index > 0) {
         g_selected_index--;
-        if (g_selected_index < (int)g_proc_count) {
-            g_inspected_pid = g_procs[g_selected_index].pid;
+        if (g_selected_index < g_view_count) {
+            g_inspected_pid = g_view[g_selected_index].pid;
             if (g_detail_open) collect_sockets_for_pid(g_inspected_pid);
         }
     }
@@ -906,10 +1246,10 @@ void netmon_select_prev(void) {
 
 void netmon_select_next(void) {
     pthread_mutex_lock(&g_mutex);
-    if (g_selected_index < (int)g_proc_count - 1) {
+    if (g_selected_index < g_view_count - 1) {
         g_selected_index++;
-        if (g_selected_index < (int)g_proc_count) {
-            g_inspected_pid = g_procs[g_selected_index].pid;
+        if (g_selected_index < g_view_count) {
+            g_inspected_pid = g_view[g_selected_index].pid;
             if (g_detail_open) collect_sockets_for_pid(g_inspected_pid);
         }
     }
@@ -918,9 +1258,9 @@ void netmon_select_next(void) {
 
 void netmon_select_index(int idx) {
     pthread_mutex_lock(&g_mutex);
-    if (idx >= 0 && idx < (int)g_proc_count) {
+    if (idx >= 0 && idx < g_view_count) {
         g_selected_index = idx;
-        g_inspected_pid = g_procs[g_selected_index].pid;
+        g_inspected_pid = g_view[g_selected_index].pid;
         if (g_detail_open) collect_sockets_for_pid(g_inspected_pid);
     }
     pthread_mutex_unlock(&g_mutex);
@@ -929,7 +1269,7 @@ void netmon_select_index(int idx) {
 void netmon_cycle_sort(void) {
     pthread_mutex_lock(&g_mutex);
     g_sort_by = (NetSortColumn)((g_sort_by + 1) % NET_SORT_COUNT);
-    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    netmon_rebuild_view();
     pthread_mutex_unlock(&g_mutex);
 }
 
@@ -941,7 +1281,7 @@ void netmon_set_sort(NetSortColumn col) {
         g_sort_by = col;
         g_sort_descending = true;
     }
-    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    netmon_rebuild_view();
     pthread_mutex_unlock(&g_mutex);
 }
 
@@ -950,39 +1290,119 @@ void netmon_set_sort_state(NetSortColumn col, bool desc) {
     pthread_mutex_lock(&g_mutex);
     g_sort_by = col;
     g_sort_descending = desc;
-    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    netmon_rebuild_view();
     pthread_mutex_unlock(&g_mutex);
 }
 
 void netmon_toggle_sort_dir(void) {
     pthread_mutex_lock(&g_mutex);
     g_sort_descending = !g_sort_descending;
-    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    netmon_rebuild_view();
     pthread_mutex_unlock(&g_mutex);
 }
 
 void netmon_toggle_totals(void) {
     pthread_mutex_lock(&g_mutex);
     g_show_lifetime_totals = !g_show_lifetime_totals;
-    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    netmon_rebuild_view();
     pthread_mutex_unlock(&g_mutex);
 }
 
 void netmon_set_totals(bool lifetime) {
     pthread_mutex_lock(&g_mutex);
     g_show_lifetime_totals = lifetime;
-    qsort(g_procs, g_proc_count, sizeof(InternalProcessRecord), compare_procs);
+    netmon_rebuild_view();
     pthread_mutex_unlock(&g_mutex);
 }
 
 void netmon_toggle_drawer(void) {
     pthread_mutex_lock(&g_mutex);
     g_detail_open = !g_detail_open;
-    if (g_detail_open && g_proc_count > 0 && g_selected_index < (int)g_proc_count) {
-        g_inspected_pid = g_procs[g_selected_index].pid;
+    if (g_detail_open && g_view_count > 0 && g_selected_index < g_view_count) {
+        g_inspected_pid = g_view[g_selected_index].pid;
         collect_sockets_for_pid(g_inspected_pid);
     }
     pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_set_fade_enabled(bool enabled) {
+    pthread_mutex_lock(&g_mutex);
+    g_fade_enabled = enabled;
+    pthread_mutex_unlock(&g_mutex);
+}
+
+bool netmon_is_fade_enabled(void) {
+    return g_fade_enabled;
+}
+
+void netmon_set_filter(const char *query) {
+    pthread_mutex_lock(&g_mutex);
+    if (query) {
+        snprintf(g_filter_query, sizeof(g_filter_query), "%s", query);
+    } else {
+        g_filter_query[0] = '\0';
+    }
+    g_selected_index = 0;
+    netmon_rebuild_view();
+    pthread_mutex_unlock(&g_mutex);
+}
+
+const char *netmon_get_filter(void) {
+    return g_filter_query;
+}
+
+void netmon_toggle_grouping(void) {
+    pthread_mutex_lock(&g_mutex);
+    g_group_procs = !g_group_procs;
+    netmon_rebuild_view();
+    pthread_mutex_unlock(&g_mutex);
+}
+
+void netmon_set_grouping(bool enabled) {
+    pthread_mutex_lock(&g_mutex);
+    g_group_procs = enabled;
+    netmon_rebuild_view();
+    pthread_mutex_unlock(&g_mutex);
+}
+
+bool netmon_is_grouping(void) {
+    return g_group_procs;
+}
+
+bool netmon_is_selected_group_parent(void) {
+    bool res = false;
+    pthread_mutex_lock(&g_mutex);
+    if (g_selected_index >= 0 && g_selected_index < g_view_count) {
+        res = g_view[g_selected_index].is_group_parent;
+    }
+    pthread_mutex_unlock(&g_mutex);
+    return res;
+}
+
+bool netmon_toggle_selected_group_expand(void) {
+    bool toggled = false;
+    pthread_mutex_lock(&g_mutex);
+    if (g_group_procs && g_selected_index >= 0 && g_selected_index < g_view_count) {
+        const char *gname = g_view[g_selected_index].name;
+        if (g_view[g_selected_index].is_group_parent || g_view[g_selected_index].is_group_child) {
+            int found = -1;
+            for (int i = 0; i < g_expanded_group_count; i++) {
+                if (strcasecmp(g_expanded_groups[i], gname) == 0) { found = i; break; }
+            }
+            if (found >= 0) {
+                for (int i = found; i < g_expanded_group_count - 1; i++) {
+                    snprintf(g_expanded_groups[i], sizeof(g_expanded_groups[i]), "%s", g_expanded_groups[i + 1]);
+                }
+                g_expanded_group_count--;
+            } else if (g_expanded_group_count < 32) {
+                snprintf(g_expanded_groups[g_expanded_group_count++], sizeof(g_expanded_groups[0]), "%s", gname);
+            }
+            netmon_rebuild_view();
+            toggled = true;
+        }
+    }
+    pthread_mutex_unlock(&g_mutex);
+    return toggled;
 }
 
 void netmon_toggle_chart(void) {
@@ -1036,7 +1456,7 @@ uint64_t netmon_get_disp_tx(void) {
 static void make_box_row(char *out, size_t out_len, const char *content, int content_display_w, int target_inner_w) {
     int pad = target_inner_w - content_display_w;
     if (pad < 0) pad = 0;
-    snprintf(out, out_len, "%s│ %s%*s │%s", CLR_BORDER, content, pad, "", CLR_RESET);
+    snprintf(out, out_len, "%s│ %s%*s %s│%s", CLR_BORDER, content, pad, "", CLR_BORDER, CLR_RESET);
 }
 
 static void make_box_top(char *out, size_t out_len, const char *title, int title_display_w, const char *title_color, int target_inner_w) {
@@ -1047,7 +1467,7 @@ static void make_box_top(char *out, size_t out_len, const char *title, int title
     for (int i = 0; i < dashes && doff < (int)sizeof(dash_buf) - 4; i++) {
         doff += snprintf(dash_buf + doff, sizeof(dash_buf) - doff, "─");
     }
-    snprintf(out, out_len, "%s╭─ %s%s%s %s%s─╮%s", CLR_BORDER, title_color, title, CLR_BORDER, dash_buf, CLR_BORDER, CLR_RESET);
+    snprintf(out, out_len, "%s╭─ %s%s%s %s─╮%s", CLR_BORDER, title_color, title, CLR_BORDER, dash_buf, CLR_RESET);
 }
 
 static void make_box_bottom(char *out, size_t out_len, const char *title, int title_display_w, const char *title_color, int target_inner_w) {
@@ -1058,7 +1478,7 @@ static void make_box_bottom(char *out, size_t out_len, const char *title, int ti
     for (int i = 0; i < dashes && doff < (int)sizeof(dash_buf) - 4; i++) {
         doff += snprintf(dash_buf + doff, sizeof(dash_buf) - doff, "─");
     }
-    snprintf(out, out_len, "%s╰─ %s%s%s %s%s─╯%s", CLR_BORDER, title_color, title, CLR_BORDER, dash_buf, CLR_BORDER, CLR_RESET);
+    snprintf(out, out_len, "%s╰─ %s%s%s %s─╯%s", CLR_BORDER, title_color, title, CLR_BORDER, dash_buf, CLR_RESET);
 }
 
 static void smooth_series(double *arr, int len, int passes) {
@@ -1327,16 +1747,16 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
 
     // Compute max rates for activity meter
     double max_rx = 1024.0, max_tx = 1024.0;
-    for (size_t i = 0; i < g_proc_count; i++) {
-        if (g_procs[i].rate_rx > max_rx) max_rx = g_procs[i].rate_rx;
-        if (g_procs[i].rate_tx > max_tx) max_tx = g_procs[i].rate_tx;
+    for (int i = 0; i < g_view_count; i++) {
+        if (g_view[i].rate_rx > max_rx) max_rx = g_view[i].rate_rx;
+        if (g_view[i].rate_tx > max_tx) max_tx = g_view[i].rate_tx;
     }
 
     int visible = max_lines - 2;
     if (visible < 1) visible = 1;
 
     int thumb_top = -1, thumb_bot = -1;
-    int total_procs = (int)g_proc_count;
+    int total_procs = g_view_count;
     if (total_procs > 0) {
         if (total_procs <= visible) {
             thumb_top = 0;
@@ -1356,13 +1776,19 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
         }
     }
 
+    double now_sec = get_time_sec();
+    bool warmup_done = (g_netmon_start_time > 0.0 && (now_sec - g_netmon_start_time) > 3.5);
+    bool filtering = (g_filter_query[0] != '\0');
     int data_start_line = line_idx;
     for (int i = 0; i < visible; i++) {
         int idx = scroll_offset + i;
         int row_l = line_idx++;
-        if (idx < (int)g_proc_count) {
-            InternalProcessRecord *p = &g_procs[idx];
-            bool is_sel = (idx == g_selected_index && is_active);
+        bool is_sel = false;
+        bool is_new_pulse = false;
+        if (idx < g_view_count) {
+            NetViewRow *p = &g_view[idx];
+            is_sel = (idx == g_selected_index && is_active);
+            is_new_pulse = (warmup_done && p->first_seen > 0.0 && (now_sec - p->first_seen) <= 2.5);
 
             char s_down[32], s_up[32], s_rx[32], s_tx[32];
             format_iec_rate(s_down, sizeof(s_down), p->rate_rx);
@@ -1373,7 +1799,6 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
             format_iec_bytes(s_rx, sizeof(s_rx), (double)disp_r);
             format_iec_bytes(s_tx, sizeof(s_tx), (double)disp_t);
 
-            // Activity meter (half rx green, half tx red)
             int half_m = meter_w / 2;
             char meter_rx[32] = {0}, meter_tx[32] = {0};
             int rx_blocks = (int)round((p->rate_rx / max_rx) * half_m);
@@ -1389,14 +1814,25 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
             for (int k = 0; k < tx_blocks; k++) mtoff += sprintf(meter_tx + mtoff, "%s", get_rate_block(p->rate_tx / max_tx));
             for (int k = 0; k < half_m - tx_blocks; k++) mtoff += sprintf(meter_tx + mtoff, " ");
 
+            char disp_name[192];
+            if (p->is_group_parent) {
+                snprintf(disp_name, sizeof(disp_name), "%s %s (%d)",
+                         p->is_expanded ? "▾" : "▸", p->name, p->group_count);
+            } else if (p->is_group_child) {
+                snprintf(disp_name, sizeof(disp_name), "  └ %s", p->name);
+            } else {
+                snprintf(disp_name, sizeof(disp_name), "%s", p->name);
+            }
+
             const char *bg = is_sel ? CLR_SEL_BG : "";
             const char *rst = is_sel ? ("\033[0m" CLR_SEL_BG) : "\033[0m";
+            const char *name_clr = filtering ? "\033[1;31m" : (is_new_pulse ? "\033[1;32m" : "\033[38;5;221m");
 
             snprintf(lines[row_l], 1024,
-                     "  %s\033[38;5;117m%-*d%s \033[38;5;221m%-*.*s%s \033[38;5;152m%*d%s \033[1;32m%*s%s \033[1;91m%*s%s \033[38;5;114m%*s%s \033[38;5;203m%*s%s  \033[1;32m%s%s\033[1;91m%s\033[0m",
+                     "  %s\033[38;5;117m%-*d%s %s%-*.*s%s \033[38;5;152m%*d%s \033[1;32m%*s%s \033[1;91m%*s%s \033[38;5;114m%*s%s \033[38;5;203m%*s%s  \033[1;32m%s%s\033[1;91m%s\033[0m",
                      bg,
                      pid_w, p->pid, rst,
-                     name_w, name_w, p->name, rst,
+                     name_clr, name_w, name_w, disp_name, rst,
                      conn_w, p->conns, rst,
                      down_w, s_down, rst,
                      up_w, s_up, rst,
@@ -1404,6 +1840,12 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
                      tx_w, s_tx, rst,
                      meter_rx, rst,
                      meter_tx);
+            if (g_fade_enabled && !is_sel && !filtering && !is_new_pulse) {
+                int fstep = ansi_table_fade_step(i, visible, scroll_offset, g_view_count);
+                if (fstep >= 0) {
+                    ansi_apply_vertical_fade(lines[row_l], 1024, fstep, true);
+                }
+            }
         } else {
             snprintf(lines[row_l], 1024, "  \033[38;5;240m--\033[0m");
         }
@@ -1425,11 +1867,11 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
 bool netmon_get_selected_proc(NetProcessRecord *out) {
     if (!out) return false;
     pthread_mutex_lock(&g_mutex);
-    if (g_proc_count == 0 || g_selected_index < 0 || g_selected_index >= (int)g_proc_count) {
+    if (g_view_count == 0 || g_selected_index < 0 || g_selected_index >= g_view_count) {
         pthread_mutex_unlock(&g_mutex);
         return false;
     }
-    InternalProcessRecord *p = &g_procs[g_selected_index];
+    NetViewRow *p = &g_view[g_selected_index];
     out->pid = p->pid;
     snprintf(out->name, sizeof(out->name), "%s", p->name);
     out->conns = p->conns;
@@ -1641,8 +2083,8 @@ int netmon_render_socket_drawer(char lines[][1024], int max_lines, int width) {
     pthread_mutex_lock(&g_mutex);
 
     int line_idx = 0;
-    const char *sel_name = (g_selected_index < (int)g_proc_count) ? g_procs[g_selected_index].name : "";
-    pid_t sel_pid = (g_selected_index < (int)g_proc_count) ? g_procs[g_selected_index].pid : 0;
+    const char *sel_name = (g_selected_index >= 0 && g_selected_index < g_view_count) ? g_view[g_selected_index].name : "";
+    pid_t sel_pid = (g_selected_index >= 0 && g_selected_index < g_view_count) ? g_view[g_selected_index].pid : 0;
 
     char title[512];
     int toff = snprintf(title, sizeof(title), "  \033[1;36m┌── Sockets: %s (PID %d) ", sel_name, sel_pid);
