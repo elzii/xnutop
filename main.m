@@ -903,6 +903,7 @@ typedef struct {
     uint64_t mem_bytes;
     char name[64];
     double cpu_pct;
+    double gpu_pct;
     double mem_pct;
     bool is_user;
     bool has_taskinfo;
@@ -937,7 +938,7 @@ static uint64_t g_prev_proc_ts = 0;
 static ProcessEntry *g_filtered_procs = NULL;
 static int g_filtered_count = 0;
 
-static int g_proc_sort_col = 0; // 0: CPU%, 1: MEM%, 2: PID, 3: NAME
+static int g_proc_sort_col = 0; // 0: CPU%, 1: MEM%, 2: PID, 3: NAME, 4: GPU%
 static int g_proc_sort_asc = 0; // 0: desc, 1: asc
 static int g_proc_scroll = 0;
 static int g_proc_selected = 0;
@@ -1031,6 +1032,15 @@ static int proc_compare(const void *a, const void *b) {
         res = (pa->pid > pb->pid) ? 1 : (pa->pid < pb->pid ? -1 : 0);
     } else if (g_proc_sort_col == 3) { // NAME
         res = strcasecmp(pa->name, pb->name);
+    } else if (g_proc_sort_col == 4) { // GPU%
+        double diff = pb->gpu_pct - pa->gpu_pct;
+        if (fabs(diff) > 0.05) {
+            res = (diff > 0) ? 1 : -1;
+        } else {
+            double cdiff = pb->cpu_pct - pa->cpu_pct;
+            if (fabs(cdiff) > 0.05) res = (cdiff > 0) ? 1 : -1;
+            else res = (pb->pid > pa->pid) ? 1 : -1;
+        }
     }
     return g_proc_sort_asc ? -res : res;
 }
@@ -1112,6 +1122,8 @@ static void apply_process_filter(void) {
             } else {
                 ProcessEntry *pr = &parents[found];
                 pr->cpu_pct += matched[i].cpu_pct;
+                pr->gpu_pct += matched[i].gpu_pct;
+                if (pr->gpu_pct > 100.0) pr->gpu_pct = 100.0;
                 pr->mem_pct += matched[i].mem_pct;
                 pr->mem_bytes += matched[i].mem_bytes;
                 pr->total_time += matched[i].total_time;
@@ -1405,11 +1417,13 @@ static void collect_processes(uint64_t total_ram) {
                     if (curr[i].gpu_time_ns >= g_prev_procs[j].gpu_time_ns) {
                         uint64_t gpu_dt_ns = curr[i].gpu_time_ns - g_prev_procs[j].gpu_time_ns;
                         gpu_pct = (double)gpu_dt_ns / (elapsed_sec * 1000000000.0) * 100.0;
+                        if (gpu_pct > 100.0) gpu_pct = 100.0;
                     }
                     break;
                 }
             }
         }
+        curr[i].gpu_pct = gpu_pct;
 
         if (curr[i].is_user) {
             summary.user_procs++;
@@ -2025,7 +2039,7 @@ static void load_xnutop_config(void) {
             statusline = parse_cfg_bool(v);
         } else if (strcmp(k, "proc_sort_col") == 0) {
             int col = atoi(v);
-            if (col >= 0 && col < 4) proc_scol = col;
+            if (col >= 0 && col < 5) proc_scol = col;
         } else if (strcmp(k, "proc_sort_asc") == 0) {
             proc_sasc = parse_cfg_bool(v) ? 1 : 0;
         } else if (strcmp(k, "net_interface") == 0 && v[0]) {
@@ -3998,6 +4012,19 @@ static void get_slice_peek(const char *src, int start_col, int target_w, char *o
     snprintf(out + ooff, out_len - ooff, "\033[0m");
 }
 
+static void proc_compute_col_widths(int target_w, int *pid_w, int *name_w, int *cpu_w, int *gpu_w, int *mem_w, int *bytes_w) {
+    int pw = 6, cw = 7, gw = 7, mw = 7, bw = 11;
+    int fixed = 2 + pw + 1 + 1 + cw + 1 + gw + 1 + mw + 1 + bw + 2; // +2 for scrollbar
+    int nw = target_w - fixed;
+    if (nw < 12) nw = 12;
+    if (pid_w)   *pid_w = pw;
+    if (name_w)  *name_w = nw;
+    if (cpu_w)   *cpu_w = cw;
+    if (gpu_w)   *gpu_w = gw;
+    if (mem_w)   *mem_w = mw;
+    if (bytes_w) *bytes_w = bw;
+}
+
 static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf) {
     char hdr[LINE_BUFFER_LEN];
     draw_section_header_to_buf(hdr, sizeof(hdr), SEC_PROC, target_w);
@@ -4005,29 +4032,26 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
     else buf_left_line("%s", hdr);
 
     const char *ind = g_proc_sort_asc ? "▲" : "▼";
-    char pidHdr[32], nameHdr[512], cpuHdr[32], memHdr[32], memBytesHdr[32];
+    char pidHdr[32], nameHdr[512], cpuHdr[32], gpuHdr[32], memHdr[32], memBytesHdr[32];
 
-    int pid_col_w   = 6;
-    int cpu_col_w   = 7;
-    int mem_col_w   = 7;
-    int bytes_col_w = 11;
-    int fixed_proc  = 2 + pid_col_w + 1 + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w + 2; // +2 for scrollbar
-    int name_col_w  = target_w - fixed_proc;
-    if (name_col_w < 16) name_col_w = 16;
+    int pid_col_w = 6, name_col_w = 16, cpu_col_w = 7, gpu_col_w = 7, mem_col_w = 7, bytes_col_w = 11;
+    proc_compute_col_widths(target_w, &pid_col_w, &name_col_w, &cpu_col_w, &gpu_col_w, &mem_col_w, &bytes_col_w);
 
-    if (g_proc_sort_col == 2) snprintf(pidHdr, sizeof(pidHdr), "PID %s ", ind);
-    else                      snprintf(pidHdr, sizeof(pidHdr), "PID   ");
+    char raw_pid[32];
+    if (g_proc_sort_col == 2) snprintf(raw_pid, sizeof(raw_pid), "PID %s", ind);
+    else                      snprintf(raw_pid, sizeof(raw_pid), "PID");
+    format_display_col(raw_pid, pid_col_w, pidHdr, sizeof(pidHdr));
 
-    if (g_proc_sort_col == 3) {
-        char raw[64];
-        snprintf(raw, sizeof(raw), "NAME %s", ind);
-        snprintf(nameHdr, sizeof(nameHdr), "%-*s", name_col_w, raw);
-    } else {
-        snprintf(nameHdr, sizeof(nameHdr), "%-*s", name_col_w, "NAME");
-    }
+    char raw_name[64];
+    if (g_proc_sort_col == 3) snprintf(raw_name, sizeof(raw_name), "NAME %s", ind);
+    else                      snprintf(raw_name, sizeof(raw_name), "NAME");
+    format_display_col(raw_name, name_col_w, nameHdr, sizeof(nameHdr));
 
     if (g_proc_sort_col == 0) snprintf(cpuHdr, sizeof(cpuHdr), " CPU%% %s", ind);
     else                      snprintf(cpuHdr, sizeof(cpuHdr), "   CPU%%");
+
+    if (g_proc_sort_col == 4) snprintf(gpuHdr, sizeof(gpuHdr), " GPU%% %s", ind);
+    else                      snprintf(gpuHdr, sizeof(gpuHdr), "   GPU%%");
 
     if (g_proc_sort_col == 1) snprintf(memHdr, sizeof(memHdr), " MEM%% %s", ind);
     else                      snprintf(memHdr, sizeof(memHdr), "   MEM%%");
@@ -4036,11 +4060,11 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
 
     const char *sec_clr = (g_current_section == SEC_PROC) ? "\033[1;36m" : "\033[1;37m";
     if (to_right_buf) {
-        buf_right_line("  %s%-*s %s %*s %*s %s\033[0m",
-                       sec_clr, pid_col_w, pidHdr, nameHdr, cpu_col_w, cpuHdr, mem_col_w, memHdr, memBytesHdr);
+        buf_right_line("  %s%s %s %s %s %s %s\033[0m",
+                       sec_clr, pidHdr, nameHdr, cpuHdr, gpuHdr, memHdr, memBytesHdr);
     } else {
-        buf_left_line("  %s%-*s %s %*s %*s %s\033[0m",
-                      sec_clr, pid_col_w, pidHdr, nameHdr, cpu_col_w, cpuHdr, mem_col_w, memHdr, memBytesHdr);
+        buf_left_line("  %s%s %s %s %s %s %s\033[0m",
+                      sec_clr, pidHdr, nameHdr, cpuHdr, gpuHdr, memHdr, memBytesHdr);
     }
 
     char sepStr[1024] = {0};
@@ -4112,7 +4136,7 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
                 row_suffix = "\033[0m";
             }
 
-            char disp_name[128];
+            char disp_name[128], col_name[256];
             if (pe.is_group_parent) {
                 snprintf(disp_name, sizeof(disp_name), "%s %s (%d)",
                          pe.is_expanded ? "▾" : "▸", pe.name, pe.group_count);
@@ -4121,13 +4145,14 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
             } else {
                 snprintf(disp_name, sizeof(disp_name), "%s", pe.name);
             }
+            format_display_col(disp_name, name_col_w, col_name, sizeof(col_name));
 
             double disp_cpu = g_proc_cpu_per_core ? (pe.cpu_pct / (double)ncpu) : pe.cpu_pct;
-            snprintf(line, sizeof(line), "  %s%-*d %-*.*s %6.1f%% %6.1f%% %*s%s",
+            snprintf(line, sizeof(line), "  %s%-*d %s %6.1f%% %6.1f%% %6.1f%% %*s%s",
                      row_prefix,
                      pid_col_w, pe.pid,
-                     name_col_w, name_col_w, disp_name,
-                     disp_cpu, pe.mem_pct,
+                     col_name,
+                     disp_cpu, pe.gpu_pct, pe.mem_pct,
                      bytes_col_w, [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String],
                      row_suffix);
             if (g_edge_fade_enabled && !is_selected && !search_match_active && !is_new_pulse) {
@@ -6009,7 +6034,7 @@ int main(int argc, char **argv) {
                             save_xnutop_config_if_persisted();
                         } else if (ch == 's' || ch == 'S') { // Cycle Sort
                             if (g_current_section == SEC_PROC) {
-                                g_proc_sort_col = (g_proc_sort_col + 1) % 4;
+                                g_proc_sort_col = (g_proc_sort_col + 1) % 5;
                                 qsort(g_filtered_procs, (size_t)g_filtered_count, sizeof(ProcessEntry), proc_compare);
                             } else if (g_current_section == SEC_NET_PROC) {
                                 netmon_cycle_sort();
@@ -6077,8 +6102,13 @@ int main(int argc, char **argv) {
                                 netmon_set_sort(NET_SORT_DOWN_RATE);
                                 save_xnutop_config_if_persisted();
                             }
-                        } else if (ch == 'u' || ch == 'U') { // Sort by UP rate
-                            if (g_current_section == SEC_NET_PROC) {
+                        } else if (ch == 'u' || ch == 'U') { // Sort by UP rate (net) or GPU% (proc)
+                            if (g_current_section == SEC_PROC) {
+                                if (g_proc_sort_col == 4) g_proc_sort_asc = !g_proc_sort_asc;
+                                else { g_proc_sort_col = 4; g_proc_sort_asc = 0; }
+                                qsort(g_filtered_procs, (size_t)g_filtered_count, sizeof(ProcessEntry), proc_compare);
+                                save_xnutop_config_if_persisted();
+                            } else if (g_current_section == SEC_NET_PROC) {
                                 netmon_set_sort(NET_SORT_UP_RATE);
                                 save_xnutop_config_if_persisted();
                             }
@@ -6375,13 +6405,13 @@ int main(int argc, char **argv) {
                                                         if (py == proc_hdr_row) {
                                                             int right_w = cur_right_w;
                                                             int rx = px - (cur_left_w + 3);
-                                                            int pid_col_w = 6, cpu_col_w = 7, mem_col_w = 7, bytes_col_w = 11;
-                                                            int name_col_w = right_w - (2 + pid_col_w + 1 + 1 + cpu_col_w + 1 + mem_col_w + 1 + bytes_col_w + 2);
-                                                            if (name_col_w < 16) name_col_w = 16;
+                                                            int pid_col_w = 6, name_col_w = 16, cpu_col_w = 7, gpu_col_w = 7, mem_col_w = 7, bytes_col_w = 11;
+                                                            proc_compute_col_widths(right_w, &pid_col_w, &name_col_w, &cpu_col_w, &gpu_col_w, &mem_col_w, &bytes_col_w);
                                                             int p_pid_end  = 2 + pid_col_w;
                                                             int p_name_end = p_pid_end + 1 + name_col_w;
                                                             int p_cpu_end  = p_name_end + 1 + cpu_col_w;
-                                                            int p_mem_end  = p_cpu_end + 1 + mem_col_w;
+                                                            int p_gpu_end  = p_cpu_end + 1 + gpu_col_w;
+                                                            int p_mem_end  = p_gpu_end + 1 + mem_col_w;
 
                                                             if (rx >= 2 && rx <= p_pid_end) {
                                                                 if (g_proc_sort_col == 2) g_proc_sort_asc = !g_proc_sort_asc;
@@ -6392,7 +6422,10 @@ int main(int argc, char **argv) {
                                                             } else if (rx > p_name_end && rx <= p_cpu_end) {
                                                                 if (g_proc_sort_col == 0) g_proc_sort_asc = !g_proc_sort_asc;
                                                                 else { g_proc_sort_col = 0; g_proc_sort_asc = 0; }
-                                                            } else if (rx > p_cpu_end && rx <= p_mem_end) {
+                                                            } else if (rx > p_cpu_end && rx <= p_gpu_end) {
+                                                                if (g_proc_sort_col == 4) g_proc_sort_asc = !g_proc_sort_asc;
+                                                                else { g_proc_sort_col = 4; g_proc_sort_asc = 0; }
+                                                            } else if (rx > p_gpu_end && rx <= p_mem_end) {
                                                                 if (g_proc_sort_col == 1) g_proc_sort_asc = !g_proc_sort_asc;
                                                                 else { g_proc_sort_col = 1; g_proc_sort_asc = 0; }
                                                             }

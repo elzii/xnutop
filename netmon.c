@@ -1519,6 +1519,32 @@ static void pad_to_width(char *line, size_t maxlen, int width) {
     }
 }
 
+void format_display_col(const char *src, int width, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    if (width <= 0) {
+        out[0] = '\0';
+        return;
+    }
+    size_t ooff = 0;
+    int col = 0;
+    const char *s = src ? src : "";
+    while (*s && col < width) {
+        int clen = 1, cw = 1;
+        utf8_char_step(s, &clen, &cw);
+        if (col + cw > width) break;
+        if (ooff + (size_t)clen >= out_len) break;
+        memcpy(out + ooff, s, (size_t)clen);
+        ooff += (size_t)clen;
+        col += cw;
+        s += clen;
+    }
+    while (col < width && ooff + 1 < out_len) {
+        out[ooff++] = ' ';
+        col++;
+    }
+    out[ooff] = '\0';
+}
+
 int netmon_render_chart_lines(char lines[7][1024], int width) {
     pthread_mutex_lock(&g_mutex);
 
@@ -1814,7 +1840,7 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
             for (int k = 0; k < tx_blocks; k++) mtoff += sprintf(meter_tx + mtoff, "%s", get_rate_block(p->rate_tx / max_tx));
             for (int k = 0; k < half_m - tx_blocks; k++) mtoff += sprintf(meter_tx + mtoff, " ");
 
-            char disp_name[192];
+            char disp_name[192], col_name[256];
             if (p->is_group_parent) {
                 snprintf(disp_name, sizeof(disp_name), "%s %s (%d)",
                          p->is_expanded ? "▾" : "▸", p->name, p->group_count);
@@ -1823,16 +1849,17 @@ int netmon_render_proc_lines(char lines[][1024], int max_lines, int width, int s
             } else {
                 snprintf(disp_name, sizeof(disp_name), "%s", p->name);
             }
+            format_display_col(disp_name, name_w, col_name, sizeof(col_name));
 
             const char *bg = is_sel ? CLR_SEL_BG : "";
             const char *rst = is_sel ? ("\033[0m" CLR_SEL_BG) : "\033[0m";
             const char *name_clr = filtering ? "\033[1;31m" : (is_new_pulse ? "\033[1;32m" : "\033[38;5;221m");
 
             snprintf(lines[row_l], 1024,
-                     "  %s\033[38;5;117m%-*d%s %s%-*.*s%s \033[38;5;152m%*d%s \033[1;32m%*s%s \033[1;91m%*s%s \033[38;5;114m%*s%s \033[38;5;203m%*s%s  \033[1;32m%s%s\033[1;91m%s\033[0m",
+                     "  %s\033[38;5;117m%-*d%s %s%s%s \033[38;5;152m%*d%s \033[1;32m%*s%s \033[1;91m%*s%s \033[38;5;114m%*s%s \033[38;5;203m%*s%s  \033[1;32m%s%s\033[1;91m%s\033[0m",
                      bg,
                      pid_w, p->pid, rst,
-                     name_clr, name_w, name_w, disp_name, rst,
+                     name_clr, col_name, rst,
                      conn_w, p->conns, rst,
                      down_w, s_down, rst,
                      up_w, s_up, rst,
