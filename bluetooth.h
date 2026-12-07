@@ -46,6 +46,7 @@ typedef struct {
 void bluetooth_init(void);
 void bluetooth_poll(void);
 void bluetooth_cleanup(void);
+bool bluetooth_consume_dirty(void);
 
 /* State & Counts */
 int  bluetooth_get_count(void);

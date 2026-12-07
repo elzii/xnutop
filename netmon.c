@@ -27,10 +27,16 @@
 #include <strings.h>
 #include <ctype.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <math.h>
 #include <pthread.h>
 #include <wchar.h>
+
+extern char **environ;
 
 #define CHART_MIN_SCALE 65536.0
 
@@ -214,7 +220,13 @@ void utf8_char_step(const char *s, int *out_bytes, int *out_width) {
 int term_display_width(const char *s) {
     int width = 0;
     while (*s) {
-        if (*s == '\033') {
+        unsigned char uc = (unsigned char)*s;
+        if (uc >= 0x20 && uc < 0x7F) {
+            width++;
+            s++;
+            continue;
+        }
+        if (uc == '\033') {
             s++;
             if (*s == '[') {
                 s++;
@@ -223,6 +235,10 @@ int term_display_width(const char *s) {
                 }
                 if (*s) s++;
             }
+            continue;
+        }
+        if (uc < 0x80) {
+            s++;
             continue;
         }
         int bytes = 1, w = 0;
@@ -529,6 +545,12 @@ static InternalProcessRecord *find_or_create_proc(pid_t pid) {
     return rec;
 }
 
+static pid_t *g_sock_pids = NULL;
+static int    g_sock_pids_cap = 0;
+static struct proc_fdinfo *g_sock_fds = NULL;
+static int    g_sock_fds_cap = 0;
+static volatile sig_atomic_t g_net_dirty = 0;
+
 static void poll_libproc_sockets(void) {
     for (size_t i = 0; i < g_proc_count; i++) {
         g_procs[i].conns = 0;
@@ -540,31 +562,43 @@ static void poll_libproc_sockets(void) {
     int num_pids = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
     if (num_pids <= 0) return;
 
-    pid_t *pids = malloc((size_t)num_pids * sizeof(pid_t));
-    if (!pids) return;
+    if (num_pids > g_sock_pids_cap) {
+        int new_cap = num_pids + 64;
+        pid_t *np = realloc(g_sock_pids, (size_t)new_cap * sizeof(pid_t));
+        if (!np) return;
+        g_sock_pids = np;
+        g_sock_pids_cap = new_cap;
+    }
 
-    int bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)((size_t)num_pids * sizeof(pid_t)));
+    int bytes = proc_listpids(PROC_ALL_PIDS, 0, g_sock_pids, (int)((size_t)g_sock_pids_cap * sizeof(pid_t)));
     int actual_pids = bytes / (int)sizeof(pid_t);
 
     for (int i = 0; i < actual_pids; i++) {
-        pid_t pid = pids[i];
+        pid_t pid = g_sock_pids[i];
         if (pid <= 0) continue;
 
         int fds_size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
         if (fds_size <= 0) continue;
 
-        struct proc_fdinfo *fds = malloc((size_t)fds_size);
-        if (!fds) continue;
+        int need_fds = (fds_size / (int)sizeof(struct proc_fdinfo)) + 16;
+        if (need_fds > g_sock_fds_cap) {
+            int new_cap = need_fds + 64;
+            struct proc_fdinfo *nf = realloc(g_sock_fds, (size_t)new_cap * sizeof(struct proc_fdinfo));
+            if (!nf) continue;
+            g_sock_fds = nf;
+            g_sock_fds_cap = new_cap;
+        }
 
-        int fds_count = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fds_size) / (int)sizeof(struct proc_fdinfo);
+        int fds_count = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, g_sock_fds,
+                                     (int)((size_t)g_sock_fds_cap * sizeof(struct proc_fdinfo))) / (int)sizeof(struct proc_fdinfo);
         int non_loopback_conns = 0;
         char rem_summary[192] = {0};
         size_t rem_off = 0;
 
         for (int j = 0; j < fds_count; j++) {
-            if (fds[j].proc_fdtype == PROX_FDTYPE_SOCKET) {
+            if (g_sock_fds[j].proc_fdtype == PROX_FDTYPE_SOCKET) {
                 struct socket_fdinfo si;
-                int sz = proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof(si));
+                int sz = proc_pidfdinfo(pid, g_sock_fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof(si));
                 if (sz == (int)sizeof(si)) {
                     int family = si.psi.soi_family;
                     int proto = si.psi.soi_protocol;
@@ -618,7 +652,6 @@ static void poll_libproc_sockets(void) {
                 }
             }
         }
-        free(fds);
 
         if (non_loopback_conns > 0) {
             InternalProcessRecord *rec = find_or_create_proc(pid);
@@ -629,7 +662,6 @@ static void poll_libproc_sockets(void) {
             }
         }
     }
-    free(pids);
 }
 
 static void collect_sockets_for_pid(pid_t pid) {
@@ -709,8 +741,33 @@ static int parse_csv_line(char *line, char **fields, int max_fields) {
 }
 
 static void collect_nettop_bandwidth(void) {
-    FILE *fp = popen("nettop -n -P -L 1 2>/dev/null", "r");
-    if (!fp) return;
+    // Spawn /usr/bin/nettop directly via posix_spawn (avoids /bin/sh wrapper overhead of popen)
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return;
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+
+    char *const argv[] = { "nettop", "-n", "-P", "-L", "1", NULL };
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, "/usr/bin/nettop", &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pipefd[1]);
+    if (rc != 0 || pid <= 0) {
+        close(pipefd[0]);
+        return;
+    }
+
+    FILE *fp = fdopen(pipefd[0], "r");
+    if (!fp) {
+        close(pipefd[0]);
+        waitpid(pid, NULL, 0);
+        return;
+    }
 
     char line[4096];
     char *fields[64];
@@ -789,7 +846,8 @@ static void collect_nettop_bandwidth(void) {
             }
         }
     }
-    pclose(fp);
+    fclose(fp);
+    waitpid(pid, NULL, 0);
 }
 
 static int compare_view_rows(const void *a, const void *b) {
@@ -984,7 +1042,20 @@ void netmon_init(void) {
 }
 
 void netmon_cleanup(void) {
-    // nothing dynamically allocated to cleanup
+    free(g_sock_pids);
+    g_sock_pids = NULL;
+    g_sock_pids_cap = 0;
+    free(g_sock_fds);
+    g_sock_fds = NULL;
+    g_sock_fds_cap = 0;
+}
+
+bool netmon_consume_dirty(void) {
+    if (g_net_dirty) {
+        g_net_dirty = 0;
+        return true;
+    }
+    return false;
 }
 
 static bool is_interface_active(int sock, const char *ifname) {
@@ -1220,6 +1291,7 @@ void netmon_poll(void) {
     if (g_history_count < NETMON_CHART_HISTORY_LEN) g_history_count++;
 
     netmon_rebuild_view();
+    g_net_dirty = 1;
 
     pthread_mutex_unlock(&g_mutex);
 }

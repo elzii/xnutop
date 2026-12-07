@@ -46,6 +46,7 @@ typedef struct {
 void netmon_init(void);
 void netmon_poll(void);
 void netmon_cleanup(void);
+bool netmon_consume_dirty(void);
 
 /* Navigation and Selection */
 int  netmon_get_proc_count(void);

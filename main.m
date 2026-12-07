@@ -355,12 +355,29 @@ static void get_terminal_size(int *out_cols, int *out_rows) {
     if (*out_rows < 10) *out_rows = 24;
 }
 
-static NSString *humanBytes(uint64_t bytes) {
-    return [NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile];
-}
-
-static NSString *humanMemBytes(uint64_t bytes) {
-    return [NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleMemory];
+static void format_human_bytes(uint64_t bytes, bool memory_style, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    const double base = memory_style ? 1024.0 : 1000.0;
+    if (bytes < (uint64_t)base) {
+        snprintf(out, out_len, "%llu %s", (unsigned long long)bytes, memory_style ? "bytes" : "B");
+        return;
+    }
+    static const char *kUnits[5] = { "KB", "MB", "GB", "TB", "PB" };
+    double val = (double)bytes / base;
+    int u = 0;
+    while (val >= base && u < 4) {
+        val /= base;
+        u++;
+    }
+    // Strip trailing ".00" / ".0" cleanly to match Finder/Activity Monitor style
+    double rounded = round(val * 100.0) / 100.0;
+    if (fabs(rounded - round(rounded)) < 0.005) {
+        snprintf(out, out_len, "%.0f %s", round(rounded), kUnits[u]);
+    } else if (fabs(val * 10.0 - round(val * 10.0)) < 0.05 || u <= 1) {
+        snprintf(out, out_len, "%.1f %s", val, kUnits[u]);
+    } else {
+        snprintf(out, out_len, "%.2f %s", val, kUnits[u]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -661,39 +678,65 @@ static processor_cpu_load_info_t g_prev_cpu_ticks = NULL;
 static natural_t g_prev_num_cpus = 0;
 static double g_cpu_activity[ACTIVITY_SECONDS] = {0};
 
-static void read_hardware_temperatures(double *out_total_temp, double out_core_temps[MAX_CORES], int num_cores, double *out_gpu_temp) {
-    *out_total_temp = 135.0;
-    for (int i = 0; i < num_cores; i++) out_core_temps[i] = 135.0;
-    *out_gpu_temp = 130.0;
+static IOHIDEventSystemClientRef g_hid_client = NULL;
+typedef struct {
+    IOHIDServiceClientRef svc;
+    int mask; // bit 0: CPU die, bit 1: GPU die
+} CachedThermalSensor;
+static CachedThermalSensor g_hid_sensors[MAX_CORES * 2];
+static int  g_hid_sensor_count = 0;
+static bool g_hid_cache_ready = false;
 
-    IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
-    if (!client) return;
+static io_service_t g_gpu_accel_svcs[8] = {0};
+static int  g_gpu_accel_cnt = 0;
+static bool g_gpu_accel_ready = false;
 
-    int page = 0xff00;
-    int usage = 5;
-    CFNumberRef pageNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
-    CFNumberRef usageNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
-    const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
-    const void *values[2] = { pageNum, usageNum };
-    CFDictionaryRef dict = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    IOHIDEventSystemClientSetMatching(client, dict);
-    CFRelease(dict);
-    CFRelease(pageNum);
-    CFRelease(usageNum);
-
-    CFArrayRef services = IOHIDEventSystemClientCopyServices(client);
-    if (!services) {
-        CFRelease(client);
-        return;
+static void cleanup_hardware_monitors(void) {
+    for (int i = 0; i < g_hid_sensor_count; i++) {
+        if (g_hid_sensors[i].svc) CFRelease(g_hid_sensors[i].svc);
+        g_hid_sensors[i].svc = NULL;
     }
+    g_hid_sensor_count = 0;
+    g_hid_cache_ready = false;
+    if (g_hid_client) {
+        CFRelease(g_hid_client);
+        g_hid_client = NULL;
+    }
+    for (int i = 0; i < g_gpu_accel_cnt; i++) {
+        if (g_gpu_accel_svcs[i]) IOObjectRelease(g_gpu_accel_svcs[i]);
+        g_gpu_accel_svcs[i] = 0;
+    }
+    g_gpu_accel_cnt = 0;
+    g_gpu_accel_ready = false;
+}
+
+static void init_thermal_sensor_cache(void) {
+    for (int i = 0; i < g_hid_sensor_count; i++) {
+        if (g_hid_sensors[i].svc) CFRelease(g_hid_sensors[i].svc);
+        g_hid_sensors[i].svc = NULL;
+    }
+    g_hid_sensor_count = 0;
+    if (!g_hid_client) {
+        g_hid_client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+        if (!g_hid_client) return;
+        int page = 0xff00;
+        int usage = 5;
+        CFNumberRef pageNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
+        CFNumberRef usageNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
+        const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
+        const void *values[2] = { pageNum, usageNum };
+        CFDictionaryRef dict = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2,
+                                                  &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        IOHIDEventSystemClientSetMatching(g_hid_client, dict);
+        CFRelease(dict);
+        CFRelease(pageNum);
+        CFRelease(usageNum);
+    }
+    CFArrayRef services = IOHIDEventSystemClientCopyServices(g_hid_client);
+    if (!services) return;
 
     CFIndex count = CFArrayGetCount(services);
-    double die_temps[MAX_CORES];
-    int die_count = 0;
-    double gpu_sum = 0;
-    int gpu_count = 0;
-
-    for (CFIndex i = 0; i < count; i++) {
+    for (CFIndex i = 0; i < count && g_hid_sensor_count < (int)(sizeof(g_hid_sensors) / sizeof(g_hid_sensors[0])); i++) {
         IOHIDServiceClientRef service = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
         CFStringRef name = IOHIDServiceClientCopyProperty(service, CFSTR("Product"));
         char nameBuf[128] = {0};
@@ -701,16 +744,49 @@ static void read_hardware_temperatures(double *out_total_temp, double out_core_t
             CFStringGetCString(name, nameBuf, sizeof(nameBuf), kCFStringEncodingUTF8);
             CFRelease(name);
         }
+        int mask = 0;
+        if (strstr(nameBuf, "tdie") || strstr(nameBuf, "TP0") || strstr(nameBuf, "TP1") || strstr(nameBuf, "CPU")) {
+            mask |= 1;
+        }
+        if (strstr(nameBuf, "TP2g") || strstr(nameBuf, "TP1g") || strstr(nameBuf, "GPU")) {
+            mask |= 2;
+        }
+        if (mask != 0) {
+            CFRetain(service);
+            g_hid_sensors[g_hid_sensor_count].svc = service;
+            g_hid_sensors[g_hid_sensor_count].mask = mask;
+            g_hid_sensor_count++;
+        }
+    }
+    CFRelease(services);
+    g_hid_cache_ready = true;
+}
 
-        IOHIDEventRef event = IOHIDServiceClientCopyEvent(service, kIOHIDEventTypeTemperature, 0, 0);
+static void read_hardware_temperatures(double *out_total_temp, double out_core_temps[MAX_CORES], int num_cores, double *out_gpu_temp) {
+    *out_total_temp = 135.0;
+    for (int i = 0; i < num_cores; i++) out_core_temps[i] = 135.0;
+    *out_gpu_temp = 130.0;
+
+    if (!g_hid_cache_ready) {
+        init_thermal_sensor_cache();
+    }
+    if (g_hid_sensor_count == 0) return;
+
+    double die_temps[MAX_CORES];
+    int die_count = 0;
+    double gpu_sum = 0;
+    int gpu_count = 0;
+
+    for (int i = 0; i < g_hid_sensor_count; i++) {
+        IOHIDEventRef event = IOHIDServiceClientCopyEvent(g_hid_sensors[i].svc, kIOHIDEventTypeTemperature, 0, 0);
         if (event) {
             double tempC = IOHIDEventGetFloatValue(event, IOHIDEventFieldBase(kIOHIDEventTypeTemperature));
             double tempF = tempC * 9.0 / 5.0 + 32.0;
             if (tempC > 10.0 && tempC < 125.0) {
-                if (strstr(nameBuf, "tdie") || strstr(nameBuf, "TP0") || strstr(nameBuf, "TP1") || strstr(nameBuf, "CPU")) {
-                    if (die_count < MAX_CORES) die_temps[die_count++] = tempF;
+                if ((g_hid_sensors[i].mask & 1) && die_count < MAX_CORES) {
+                    die_temps[die_count++] = tempF;
                 }
-                if (strstr(nameBuf, "TP2g") || strstr(nameBuf, "TP1g") || strstr(nameBuf, "GPU")) {
+                if (g_hid_sensors[i].mask & 2) {
                     gpu_sum += tempF;
                     gpu_count++;
                 }
@@ -718,8 +794,6 @@ static void read_hardware_temperatures(double *out_total_temp, double out_core_t
             CFRelease(event);
         }
     }
-    CFRelease(services);
-    CFRelease(client);
 
     if (die_count > 0) {
         double sum = 0;
@@ -734,23 +808,47 @@ static void read_hardware_temperatures(double *out_total_temp, double out_core_t
     }
 }
 
+static void init_gpu_accel_cache(void) {
+    for (int i = 0; i < g_gpu_accel_cnt; i++) {
+        if (g_gpu_accel_svcs[i]) IOObjectRelease(g_gpu_accel_svcs[i]);
+        g_gpu_accel_svcs[i] = 0;
+    }
+    g_gpu_accel_cnt = 0;
+    CFMutableDictionaryRef match = IOServiceMatching("IOAccelerator");
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) == KERN_SUCCESS && it) {
+        io_service_t service;
+        while ((service = IOIteratorNext(it)) != 0) {
+            if (g_gpu_accel_cnt < 8) {
+                g_gpu_accel_svcs[g_gpu_accel_cnt++] = service;
+            } else {
+                IOObjectRelease(service);
+            }
+        }
+        IOObjectRelease(it);
+    }
+    g_gpu_accel_ready = true;
+}
+
 static void read_gpu_statistics(double *out_pct, double *out_power_w, uint64_t *out_used, uint64_t *out_total) {
     *out_pct = 0.0;
     *out_power_w = 0.5;
     *out_used = 0;
-    *out_total = 0;
 
-    size_t len = sizeof(*out_total);
-    sysctlbyname("hw.memsize", out_total, &len, NULL, 0);
+    static uint64_t cached_memsize = 0;
+    if (cached_memsize == 0) {
+        size_t len = sizeof(cached_memsize);
+        sysctlbyname("hw.memsize", &cached_memsize, &len, NULL, 0);
+    }
+    *out_total = cached_memsize;
 
-    CFMutableDictionaryRef match = IOServiceMatching("IOAccelerator");
-    io_iterator_t it;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) != KERN_SUCCESS) return;
+    if (!g_gpu_accel_ready) {
+        init_gpu_accel_cache();
+    }
 
-    io_service_t service;
-    while ((service = IOIteratorNext(it)) != 0) {
+    for (int i = 0; i < g_gpu_accel_cnt; i++) {
         CFMutableDictionaryRef props = NULL;
-        if (IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+        if (IORegistryEntryCreateCFProperties(g_gpu_accel_svcs[i], &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
             CFDictionaryRef stats = (CFDictionaryRef)CFDictionaryGetValue(props, CFSTR("PerformanceStatistics"));
             if (stats) {
                 CFNumberRef util = (CFNumberRef)CFDictionaryGetValue(stats, CFSTR("Device Utilization %"));
@@ -767,10 +865,10 @@ static void read_gpu_statistics(double *out_pct, double *out_power_w, uint64_t *
                 }
             }
             CFRelease(props);
+        } else {
+            g_gpu_accel_ready = false; // Refresh cache on next poll if registry entry invalidated
         }
-        IOObjectRelease(service);
     }
-    IOObjectRelease(it);
 
     *out_power_w = 0.8 + (*out_pct / 100.0) * 19.5;
 }
@@ -1270,17 +1368,47 @@ static int collect_all_pid_gpu_times(PidGpuTime *entries, int max_entries) {
     return count;
 }
 
+static int cmp_pid_gpu_entry(const void *a, const void *b) {
+    pid_t pa = ((const PidGpuTime *)a)->pid;
+    pid_t pb = ((const PidGpuTime *)b)->pid;
+    return (pa > pb) - (pa < pb);
+}
+
+static int cmp_kinfo_by_pid(const void *a, const void *b) {
+    pid_t pa = ((const struct kinfo_proc *)a)->kp_proc.p_pid;
+    pid_t pb = ((const struct kinfo_proc *)b)->kp_proc.p_pid;
+    return (pa > pb) - (pa < pb);
+}
+
+static const ProcessEntry *find_prev_proc_sorted(pid_t pid) {
+    if (!g_prev_procs || g_prev_proc_count <= 0) return NULL;
+    int lo = 0, hi = g_prev_proc_count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        pid_t mp = g_prev_procs[mid].pid;
+        if (mp == pid) return &g_prev_procs[mid];
+        if (mp < pid) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return NULL;
+}
+
 static uint64_t lookup_pid_gpu_ns(pid_t pid, const PidGpuTime *entries, int count) {
-    for (int i = 0; i < count; i++) {
-        if (entries[i].pid == pid) return entries[i].gpu_time_ns;
+    int lo = 0, hi = count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        pid_t mp = entries[mid].pid;
+        if (mp == pid) return entries[mid].gpu_time_ns;
+        if (mp < pid) lo = mid + 1;
+        else hi = mid - 1;
     }
     return 0;
 }
 
 static void collect_processes(uint64_t total_ram) {
     uint64_t now_ts = mach_absolute_time();
-    mach_timebase_info_data_t tb;
-    mach_timebase_info(&tb);
+    static mach_timebase_info_data_t tb = {0};
+    if (tb.denom == 0) mach_timebase_info(&tb);
 
     double elapsed_sec = 0.0;
     if (g_prev_proc_ts > 0 && now_ts > g_prev_proc_ts) {
@@ -1309,6 +1437,9 @@ static void collect_processes(uint64_t total_ram) {
         return;
     }
 
+    // Sort kprocs once by PID so duplicate check is O(1) and g_prev_procs stays sorted for O(log N) binary search
+    qsort(kprocs, (size_t)count, sizeof(struct kinfo_proc), cmp_kinfo_by_pid);
+
     ProcessEntry *curr = (ProcessEntry *)calloc((size_t)count, sizeof(ProcessEntry));
     if (!curr) {
         free(kprocs);
@@ -1318,36 +1449,30 @@ static void collect_processes(uint64_t total_ram) {
 
     PidGpuTime gpu_map[MAX_PID_GPU_ENTRIES];
     int gpu_map_cnt = collect_all_pid_gpu_times(gpu_map, MAX_PID_GPU_ENTRIES);
+    if (gpu_map_cnt > 1) {
+        qsort(gpu_map, (size_t)gpu_map_cnt, sizeof(PidGpuTime), cmp_pid_gpu_entry);
+    }
     uid_t my_uid = getuid();
     int ncpu = get_logical_cpu_count();
-    bool need_ps_fallback = false;
+
+    ProcSummaryStats summary;
+    memset(&summary, 0, sizeof(summary));
 
     double sample_now_sec = get_time_sec();
+    pid_t last_p = -1;
     for (int i = 0; i < count; i++) {
         pid_t p = kprocs[i].kp_proc.p_pid;
-        if (p <= 0) continue;
-
-        bool dup = false;
-        for (int k = 0; k < valid; k++) {
-            if (curr[k].pid == p) { dup = true; break; }
-        }
-        if (dup) continue;
+        if (p <= 0 || p == last_p) continue;
+        last_p = p;
 
         uid_t puid = kprocs[i].kp_eproc.e_ucred.cr_uid;
         bool is_user = (my_uid >= 500) ? (puid == my_uid) : (puid >= 500 && puid < 65534);
 
+        const ProcessEntry *prev = find_prev_proc_sorted(p);
         curr[valid].pid = p;
         curr[valid].is_user = is_user;
         curr[valid].gpu_time_ns = lookup_pid_gpu_ns(p, gpu_map, gpu_map_cnt);
-        curr[valid].first_seen = sample_now_sec;
-        if (g_prev_procs) {
-            for (int j = 0; j < g_prev_proc_count; j++) {
-                if (g_prev_procs[j].pid == p) {
-                    curr[valid].first_seen = g_prev_procs[j].first_seen;
-                    break;
-                }
-            }
-        }
+        curr[valid].first_seen = prev ? prev->first_seen : sample_now_sec;
 
         proc_name(p, curr[valid].name, sizeof(curr[valid].name));
         if (curr[valid].name[0] == '\0' && kprocs[i].kp_proc.p_comm[0] != '\0') {
@@ -1364,81 +1489,38 @@ static void collect_processes(uint64_t total_ram) {
             curr[valid].mem_bytes = ti.pti_resident_size;
             curr[valid].mem_pct = total_ram > 0 ? ((double)ti.pti_resident_size / (double)total_ram) * 100.0 : 0.0;
 
-            if (elapsed_sec > 0.05 && g_prev_procs) {
-                for (int j = 0; j < g_prev_proc_count; j++) {
-                    if (g_prev_procs[j].pid == p && g_prev_procs[j].has_taskinfo) {
-                        if (curr[valid].total_time >= g_prev_procs[j].total_time) {
-                            uint64_t dt_ns = curr[valid].total_time - g_prev_procs[j].total_time;
-                            curr[valid].cpu_pct = (double)dt_ns / (elapsed_sec * 1000000000.0) * 100.0;
-                        }
-                        break;
-                    }
-                }
+            if (elapsed_sec > 0.05 && prev && prev->has_taskinfo && curr[valid].total_time >= prev->total_time) {
+                uint64_t dt_ns = curr[valid].total_time - prev->total_time;
+                curr[valid].cpu_pct = (double)dt_ns / (elapsed_sec * 1000000000.0) * 100.0;
             }
         } else {
             curr[valid].has_taskinfo = false;
-            need_ps_fallback = true;
+        }
+
+        double gpu_pct = 0.0;
+        if (elapsed_sec > 0.05 && prev && curr[valid].gpu_time_ns >= prev->gpu_time_ns) {
+            uint64_t gpu_dt_ns = curr[valid].gpu_time_ns - prev->gpu_time_ns;
+            gpu_pct = (double)gpu_dt_ns / (elapsed_sec * 1000000000.0) * 100.0;
+            if (gpu_pct > 100.0) gpu_pct = 100.0;
+        }
+        curr[valid].gpu_pct = gpu_pct;
+
+        if (is_user) {
+            summary.user_procs++;
+            summary.user_cpu_raw += curr[valid].cpu_pct;
+            summary.user_cpu_pct += curr[valid].cpu_pct / (double)ncpu;
+            summary.user_mem_pct += curr[valid].mem_pct;
+            summary.user_gpu_pct += gpu_pct;
+        } else {
+            summary.sys_procs++;
+            summary.sys_cpu_raw += curr[valid].cpu_pct;
+            summary.sys_cpu_pct += curr[valid].cpu_pct / (double)ncpu;
+            summary.sys_mem_pct += curr[valid].mem_pct;
+            summary.sys_gpu_pct += gpu_pct;
         }
         valid++;
     }
     free(kprocs);
-
-    if (need_ps_fallback) {
-        FILE *fp = popen("ps -axo pid=,pcpu=,rss= 2>/dev/null", "r");
-        if (fp) {
-            char line[256];
-            while (fgets(line, sizeof(line), fp)) {
-                int pid_val = 0;
-                double pcpu = 0.0;
-                unsigned long long rss_kb = 0;
-                if (sscanf(line, " %d %lf %llu", &pid_val, &pcpu, &rss_kb) == 3 && pid_val > 0) {
-                    for (int i = 0; i < valid; i++) {
-                        if (curr[i].pid == (pid_t)pid_val && !curr[i].has_taskinfo) {
-                            curr[i].cpu_pct = pcpu;
-                            curr[i].mem_bytes = (uint64_t)rss_kb * 1024ULL;
-                            curr[i].mem_pct = total_ram > 0 ? ((double)curr[i].mem_bytes / (double)total_ram) * 100.0 : 0.0;
-                            break;
-                        }
-                    }
-                }
-            }
-            pclose(fp);
-        }
-    }
-
-    ProcSummaryStats summary;
-    memset(&summary, 0, sizeof(summary));
-
-    for (int i = 0; i < valid; i++) {
-        double gpu_pct = 0.0;
-        if (elapsed_sec > 0.05 && g_prev_procs) {
-            for (int j = 0; j < g_prev_proc_count; j++) {
-                if (g_prev_procs[j].pid == curr[i].pid) {
-                    if (curr[i].gpu_time_ns >= g_prev_procs[j].gpu_time_ns) {
-                        uint64_t gpu_dt_ns = curr[i].gpu_time_ns - g_prev_procs[j].gpu_time_ns;
-                        gpu_pct = (double)gpu_dt_ns / (elapsed_sec * 1000000000.0) * 100.0;
-                        if (gpu_pct > 100.0) gpu_pct = 100.0;
-                    }
-                    break;
-                }
-            }
-        }
-        curr[i].gpu_pct = gpu_pct;
-
-        if (curr[i].is_user) {
-            summary.user_procs++;
-            summary.user_cpu_raw += curr[i].cpu_pct;
-            summary.user_cpu_pct += curr[i].cpu_pct / (double)ncpu;
-            summary.user_mem_pct += curr[i].mem_pct;
-            summary.user_gpu_pct += gpu_pct;
-        } else {
-            summary.sys_procs++;
-            summary.sys_cpu_raw += curr[i].cpu_pct;
-            summary.sys_cpu_pct += curr[i].cpu_pct / (double)ncpu;
-            summary.sys_mem_pct += curr[i].mem_pct;
-            summary.sys_gpu_pct += gpu_pct;
-        }
-    }
 
     if (summary.user_cpu_pct > 100.0) summary.user_cpu_pct = 100.0;
     if (summary.user_mem_pct > 100.0) summary.user_mem_pct = 100.0;
@@ -2803,9 +2885,10 @@ static int build_proc_detail_modal(char lines[64][LINE_BUFFER_LEN], int box_w, i
     }
     append_metric_graph_rows(body, &bcnt, 256, "GPU", st->gpu_pct, "\033[1;35m", st->gpu_hist, st->hist_count, extra);
 
-    NSString *rssStr = humanMemBytes(st->mem_rss);
-    NSString *vszStr = humanMemBytes(st->mem_vsz);
-    snprintf(extra, sizeof(extra), "\033[38;5;245mRSS: %s | VSZ: %s\033[0m", [rssStr UTF8String], [vszStr UTF8String]);
+    char rssStr[32], vszStr[32];
+    format_human_bytes(st->mem_rss, true, rssStr, sizeof(rssStr));
+    format_human_bytes(st->mem_vsz, true, vszStr, sizeof(vszStr));
+    snprintf(extra, sizeof(extra), "\033[38;5;245mRSS: %s | VSZ: %s\033[0m", rssStr, vszStr);
     append_metric_graph_rows(body, &bcnt, 256, "MEM", st->mem_pct, "\033[1;36m", st->mem_hist, st->hist_count, extra);
 
     body[bcnt++][0] = '\0';
@@ -4147,13 +4230,15 @@ static void render_proc_section_lines(int target_w, int sec_h, bool to_right_buf
             }
             format_display_col(disp_name, name_col_w, col_name, sizeof(col_name));
 
+            char mem_str[32];
+            format_human_bytes(pe.mem_bytes, true, mem_str, sizeof(mem_str));
             double disp_cpu = g_proc_cpu_per_core ? (pe.cpu_pct / (double)ncpu) : pe.cpu_pct;
             snprintf(line, sizeof(line), "  %s%-*d %s %6.1f%% %6.1f%% %6.1f%% %*s%s",
                      row_prefix,
                      pid_col_w, pe.pid,
                      col_name,
                      disp_cpu, pe.gpu_pct, pe.mem_pct,
-                     bytes_col_w, [[humanMemBytes(pe.mem_bytes) stringByAppendingString:@""] UTF8String],
+                     bytes_col_w, mem_str,
                      row_suffix);
             if (g_edge_fade_enabled && !is_selected && !search_match_active && !is_new_pulse) {
                 int fstep = ansi_table_fade_step(i, proc_avail, g_proc_scroll, g_filtered_count);
@@ -4228,11 +4313,13 @@ static void build_dashboard_buffers(VolumeInfo *vols, NSUInteger volCount, Volum
             if ([shortName length] > 18) shortName = [shortName substringToIndex:18];
 
             char line[LINE_BUFFER_LEN];
+            char usedStr[32], freeStr[32], totStr[32];
+            format_human_bytes(v.used, false, usedStr, sizeof(usedStr));
+            format_human_bytes(v.freeSpace, false, freeStr, sizeof(freeStr));
+            format_human_bytes(v.total, false, totStr, sizeof(totStr));
             snprintf(line, sizeof(line), "  \033[1;37m%-18s\033[0m\033[0;37m%9s %9s %11s\033[0m  ",
                      [shortName UTF8String],
-                     [[humanBytes(v.used) stringByAppendingString:@""] UTF8String],
-                     [[humanBytes(v.freeSpace) stringByAppendingString:@""] UTF8String],
-                     [[humanBytes(v.total) stringByAppendingString:@""] UTF8String]);
+                     usedStr, freeStr, totStr);
             append_bar(line, sizeof(line), v.pctUsed, barLeftWidth, v.trend);
             int loff = (int)strlen(line);
             snprintf(line + loff, sizeof(line) - loff, " %5.1f%%", v.pctUsed);
@@ -4260,11 +4347,11 @@ static void build_dashboard_buffers(VolumeInfo *vols, NSUInteger volCount, Volum
     for (int i = 0; i < 5; i++) {
         MemoryRow r = memRows[i];
         char line[LINE_BUFFER_LEN];
+        char szStr[32], totStr[32];
+        format_human_bytes(r.size, true, szStr, sizeof(szStr));
+        format_human_bytes(r.total, true, totStr, sizeof(totStr));
         snprintf(line, sizeof(line), "  \033[1;37m%-18s\033[0m\033[0;37m%9s %9s %11s\033[0m  ",
-                 r.name,
-                 [[humanMemBytes(r.size) stringByAppendingString:@""] UTF8String],
-                 "",
-                 [[humanMemBytes(r.total) stringByAppendingString:@""] UTF8String]);
+                 r.name, szStr, "", totStr);
         append_bar(line, sizeof(line), r.pct, barLeftWidth, r.trend);
         int loff = (int)strlen(line);
         snprintf(line + loff, sizeof(line) - loff, " %5.1f%%", r.pct);
@@ -4865,11 +4952,14 @@ static void on_xnu_info_pages_progress(
 
 static void *info_worker_thread(void *arg) {
     (void)arg;
-    xnu_info_run_pages_with_callback(on_xnu_info_pages_progress, NULL);
-    pthread_mutex_lock(&g_info_mutex);
-    g_info_loading = false;
-    pthread_mutex_unlock(&g_info_mutex);
-    g_soft_render = 1;
+    @autoreleasepool {
+        usleep(200000); // Avoid contending with startup first-frame hardware polls
+        xnu_info_run_pages_with_callback(on_xnu_info_pages_progress, NULL);
+        pthread_mutex_lock(&g_info_mutex);
+        g_info_loading = false;
+        pthread_mutex_unlock(&g_info_mutex);
+        g_soft_render = 1;
+    }
     return NULL;
 }
 
@@ -5294,8 +5384,11 @@ static void *net_worker_thread(void *arg) {
     (void)arg;
     while (g_net_running && g_running) {
         netmon_poll();
-        for (int i = 0; i < 15 && g_net_running && g_running; i++) {
-            usleep(100000); // 100ms * 15 = 1.5s
+        int slices = (int)llround(g_interval * 10.0);
+        if (slices < 10) slices = 10;
+        if (slices > 50) slices = 50;
+        for (int i = 0; i < slices && g_net_running && g_running; i++) {
+            usleep(100000);
         }
     }
     return NULL;
@@ -5432,106 +5525,110 @@ int main(int argc, char **argv) {
         usleep(150000); // 150ms
 
         double last_metric_poll = 0.0;
-        double last_bt_poll = 0.0;
         double last_detail_poll = 0.0;
         double last_detail_ps_poll = 0.0;
         bool first = true;
         bool need_redraw = true;
 
         while (g_running) {
-            int cols = 80, rows = 24;
-            get_terminal_size(&cols, &rows);
+            @autoreleasepool {
+                int cols = 80, rows = 24;
+                get_terminal_size(&cols, &rows);
 
-            double now = get_time_sec();
+                double now = get_time_sec();
 
-            // Periodic hardware metrics polling (Volumes, Memory, CPU/GPU, Processes)
-            if (first || (now - last_metric_poll >= g_interval)) {
-                VolumeInfo *newVols = NULL;
-                NSUInteger newVolCount = 0;
-                if (collect_volumes(&newVols, &newVolCount) != 0) {
-                    newVols = NULL;
-                    newVolCount = 0;
+                // Periodic hardware metrics polling (Volumes, Memory, CPU/GPU, Processes)
+                if (first || (now - last_metric_poll >= g_interval)) {
+                    VolumeInfo *newVols = NULL;
+                    NSUInteger newVolCount = 0;
+                    if (collect_volumes(&newVols, &newVolCount) != 0) {
+                        newVols = NULL;
+                        newVolCount = 0;
+                    }
+                    free_volumes(prevVols, prevVolCount);
+                    prevVols = vols;
+                    prevVolCount = volCount;
+                    vols = newVols;
+                    volCount = newVolCount;
+
+                    prevMem = currMem;
+                    if (collect_memory(&currMem) != 0) {
+                        memset(&currMem, 0, sizeof(currMem));
+                    }
+
+                    collect_cpu_gpu(&cg, currMem.used, currMem.total);
+                    collect_processes(currMem.total);
+                    last_metric_poll = now;
+                    need_redraw = true;
                 }
-                free_volumes(prevVols, prevVolCount);
-                prevVols = vols;
-                prevVolCount = volCount;
-                vols = newVols;
-                volCount = newVolCount;
 
-                prevMem = currMem;
-                if (collect_memory(&currMem) != 0) {
-                    memset(&currMem, 0, sizeof(currMem));
+                // Live 0.5s telemetry refresh while Process Inspector popup is open
+                if (g_proc_detail_active && !g_kill_confirm_active && (now - last_detail_poll >= 0.5)) {
+                    bool do_ps = (now - last_detail_ps_poll >= 5.0);
+                    refresh_proc_detail_live(currMem.total, do_ps);
+                    last_detail_poll = now;
+                    if (do_ps) last_detail_ps_poll = now;
+                    need_redraw = true;
                 }
 
-                collect_cpu_gpu(&cg, currMem.used, currMem.total);
-                collect_processes(currMem.total);
-                last_metric_poll = now;
-                need_redraw = true;
-            }
-
-            // Live 0.5s telemetry refresh while Process Inspector popup is open
-            if (g_proc_detail_active && !g_kill_confirm_active && (now - last_detail_poll >= 0.5)) {
-                bool do_ps = (now - last_detail_ps_poll >= 2.0);
-                refresh_proc_detail_live(currMem.total, do_ps);
-                last_detail_poll = now;
-                if (do_ps) last_detail_ps_poll = now;
-                need_redraw = true;
-            }
-
-            // Periodic Bluetooth poll (every 5 seconds)
-            if (first || (now - last_bt_poll >= 5.0)) {
-                bluetooth_poll();
-                last_bt_poll = now;
-                need_redraw = true;
-            }
-
-            if (g_once) {
-                netmon_poll();
-            }
-
-            if (need_redraw || g_need_render || g_soft_render) {
-                if (g_need_render) {
-                    g_need_render = 0;
-                    g_soft_render = 0;
-                    fputs("\033[2J", stdout);
+                if (g_once) {
+                    bluetooth_poll();
+                    netmon_poll();
                 } else {
-                    g_soft_render = 0;
-                }
-                need_redraw = false;
-
-                if (g_workspace_page > 0) {
-                    render_info_screen(cols, rows,
-                                       vols, volCount, first ? NULL : prevVols, prevVolCount,
-                                       &currMem, first ? NULL : &prevMem, &cg);
-                } else {
-                    render_all(vols, volCount, first ? NULL : prevVols, prevVolCount,
-                               &currMem, first ? NULL : &prevMem, &cg, cols, rows);
-                }
-                if (first && !g_once && !g_info_prewarmed) {
-                    start_info_collection();
-                }
-                first = false;
-            }
-
-            if (g_once) break;
-
-            // Wait for user input or next tick (up to 100ms so network rates / animations stay responsive)
-            double time_until_poll = g_interval - (get_time_sec() - last_metric_poll);
-            if (time_until_poll < 0.01) time_until_poll = 0.01;
-            int wait_ms = (int)(time_until_poll * 1000.0);
-            if (wait_ms > 100) wait_ms = 100;
-            if (wait_ms < 10)  wait_ms = 10;
-
-            struct pollfd pfd;
-            pfd.fd = STDIN_FILENO;
-            pfd.events = POLLIN;
-
-            if (isatty(STDIN_FILENO)) {
-                int pret = poll(&pfd, 1, wait_ms);
-                if (pret > 0 && (pfd.revents & POLLIN)) {
-                    char ch = 0;
-                    if (read(STDIN_FILENO, &ch, 1) == 1) {
+                    // Dirty flags set by background BT and netmon worker threads trigger redraws without busy 10fps polling
+                    if (bluetooth_consume_dirty() || netmon_consume_dirty()) {
                         need_redraw = true;
+                    }
+                }
+
+                if (need_redraw || g_need_render || g_soft_render) {
+                    if (g_need_render) {
+                        g_need_render = 0;
+                        g_soft_render = 0;
+                        fputs("\033[2J", stdout);
+                    } else {
+                        g_soft_render = 0;
+                    }
+                    need_redraw = false;
+
+                    if (g_workspace_page > 0) {
+                        render_info_screen(cols, rows,
+                                           vols, volCount, first ? NULL : prevVols, prevVolCount,
+                                           &currMem, first ? NULL : &prevMem, &cg);
+                    } else {
+                        render_all(vols, volCount, first ? NULL : prevVols, prevVolCount,
+                                   &currMem, first ? NULL : &prevMem, &cg, cols, rows);
+                    }
+                    if (first && !g_once && !g_info_prewarmed) {
+                        start_info_collection();
+                    }
+                    first = false;
+                }
+
+                if (g_once) break;
+
+                // Block in poll() up to next scheduled metric/inspector tick or 200ms background check
+                double time_until_poll = g_interval - (get_time_sec() - last_metric_poll);
+                if (g_proc_detail_active && !g_kill_confirm_active) {
+                    double det_rem = 0.5 - (get_time_sec() - last_detail_poll);
+                    if (det_rem < time_until_poll) time_until_poll = det_rem;
+                }
+                if (time_until_poll < 0.01) time_until_poll = 0.01;
+                int wait_ms = (int)(time_until_poll * 1000.0);
+                int max_wait = g_proc_detail_active ? 100 : 250;
+                if (wait_ms > max_wait) wait_ms = max_wait;
+                if (wait_ms < 10)  wait_ms = 10;
+
+                struct pollfd pfd;
+                pfd.fd = STDIN_FILENO;
+                pfd.events = POLLIN;
+
+                if (isatty(STDIN_FILENO)) {
+                    int pret = poll(&pfd, 1, wait_ms);
+                    if (pret > 0 && (pfd.revents & POLLIN)) {
+                        char ch = 0;
+                        if (read(STDIN_FILENO, &ch, 1) == 1) {
+                            need_redraw = true;
 
                         // Handle Info screen (xnu_info 3-page carousel: workspace_page 1 & 2)
                         if (g_workspace_page > 0) {
@@ -6604,13 +6701,14 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
+                    } else if (netmon_consume_dirty() || bluetooth_consume_dirty()) {
+                        need_redraw = true;
+                    }
                 } else {
-                    need_redraw = true; // refresh for continuous network bandwidth graph/rates
+                    usleep(50000);
+                    need_redraw = true;
                 }
-            } else {
-                usleep(50000);
-                need_redraw = true;
-            }
+            } // @autoreleasepool
         }
 
         if (g_net_running) {
@@ -6619,6 +6717,7 @@ int main(int argc, char **argv) {
         }
         netmon_cleanup();
         bluetooth_cleanup();
+        cleanup_hardware_monitors();
 
         restore_terminal();
         free_volumes(prevVols, prevVolCount);
